@@ -178,25 +178,56 @@ class OpenSSLCompatibilityTests(unittest.TestCase):
                 self.fail(f"OpenSSL failed: {result.stderr}")
             return out_file.read_bytes()
 
-    def test_all_modes_match_openssl(self) -> None:
-        key = bytes.fromhex("00112233445566778899aabbccddeeff")
+def test_all_modes_match_openssl(self) -> None:
+        """Verify project output matches OpenSSL for all 3 key sizes × 4 modes."""
+        # Fixed test keys, one per key size
+        test_keys: dict[int, bytes] = {
+            128: bytes.fromhex("00112233445566778899aabbccddeeff"),
+            192: bytes.fromhex("00112233445566778899aabbccddeeff0011223344556677"),
+            256: bytes.fromhex(
+                "00112233445566778899aabbccddeeff"
+                "00112233445566778899aabbccddeeff"
+            ),
+        }
         iv = bytes.fromhex("0102030405060708090a0b0c0d0e0f10")
-        cases = (
-            ("ECB", "aes-128-ecb", None),
-            ("CBC", "aes-128-cbc", iv),
-            ("CFB", "aes-128-cfb", iv),
-            ("OFB", "aes-128-ofb", iv),
-        )
-        for mode, algorithm, case_iv in cases:
-            plaintext = f"AES interoperability test for {mode} mode.".encode("ascii")
-            ours = encrypt_bytes(plaintext, key, mode=mode, iv=case_iv)
-            theirs = self._openssl_encrypt(
-                algorithm,
-                key.hex(),
-                plaintext,
-                None if case_iv is None else case_iv.hex(),
-            )
-            self.assertEqual(ours.ciphertext, theirs)
+
+        # Map (key_bits, mode) -> OpenSSL algorithm string
+        openssl_alg: dict[tuple[int, str], str] = {
+            (128, "ECB"): "aes-128-ecb",
+            (128, "CBC"): "aes-128-cbc",
+            (128, "CFB"): "aes-128-cfb",
+            (128, "OFB"): "aes-128-ofb",
+            (192, "ECB"): "aes-192-ecb",
+            (192, "CBC"): "aes-192-cbc",
+            (192, "CFB"): "aes-192-cfb",
+            (192, "OFB"): "aes-192-ofb",
+            (256, "ECB"): "aes-256-ecb",
+            (256, "CBC"): "aes-256-cbc",
+            (256, "CFB"): "aes-256-cfb",
+            (256, "OFB"): "aes-256-ofb",
+        }
+
+        for key_bits in ALL_KEY_SIZES:
+            key = test_keys[key_bits]
+            for mode in ALL_MODES:
+                algorithm = openssl_alg[(key_bits, mode)]
+                case_iv = None if mode == "ECB" else iv
+                plaintext = (
+                    f"AES interoperability test – {key_bits}-bit {mode} mode."
+                    .encode("ascii")
+                )
+                ours = encrypt_bytes(plaintext, key, mode=mode, iv=case_iv)
+                theirs = self._openssl_encrypt(
+                    algorithm,
+                    key.hex(),
+                    plaintext,
+                    None if case_iv is None else case_iv.hex(),
+                )
+                self.assertEqual(
+                    ours.ciphertext,
+                    theirs,
+                    msg=f"Mismatch at key_bits={key_bits}, mode={mode}",
+                )
 
 
 if __name__ == "__main__":
