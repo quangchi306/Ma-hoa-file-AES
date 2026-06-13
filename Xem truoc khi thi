@@ -1,0 +1,6 @@
+1. Ép kiểu trong file thành int vào mảng a 
+f = open("file_name", "r") 
+a = []
+for line in f:
+  a += map(int, line.split()) #Ép các phần tử thành int 
+  a += line.split() #các po
