@@ -1,12 +1,16 @@
 from __future__ import annotations
 
-"""Compare project AES byte encryption with OpenSSL for ECB/CBC/CFB/OFB.
+"""Compare AES output of this project with OpenSSL for Task 4.
 
-Tests all combinations of:
-  - Key sizes : 128-bit (16 bytes), 192-bit (24 bytes), 256-bit (32 bytes)
-  - Block modes: ECB, CBC, CFB, OFB
+Two comparisons are performed:
+1. Byte-level encryption from core.aes_engine.encrypt_bytes().
+2. File-level encryption from core.file_processor.encrypt_file().
+   Because the project .aes file contains a 32-byte custom header,
+   the header is removed before comparing ciphertext with OpenSSL.
 """
 
+import argparse
+import csv
 from pathlib import Path
 import shutil
 import subprocess
@@ -18,8 +22,9 @@ if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
 from core.aes_engine import encrypt_bytes
+from core.file_format import HEADER_STRUCT
+from core.file_processor import encrypt_file
 
-# Map (key_bits, mode) -> OpenSSL algorithm string
 OPENSSL_ALGORITHMS: dict[tuple[int, str], str] = {
     (128, "ECB"): "aes-128-ecb",
     (128, "CBC"): "aes-128-cbc",
@@ -35,7 +40,6 @@ OPENSSL_ALGORITHMS: dict[tuple[int, str], str] = {
     (256, "OFB"): "aes-256-ofb",
 }
 
-# Fixed test keys for each key size (deterministic, easy to reproduce)
 TEST_KEYS: dict[int, bytes] = {
     128: bytes.fromhex("00112233445566778899aabbccddeeff"),
     192: bytes.fromhex("00112233445566778899aabbccddeeff0011223344556677"),
@@ -43,6 +47,8 @@ TEST_KEYS: dict[int, bytes] = {
 }
 
 TEST_IV = bytes.fromhex("0102030405060708090a0b0c0d0e0f10")
+ALL_MODES = ("ECB", "CBC", "CFB", "OFB")
+ALL_KEY_SIZES = (128, 192, 256)
 
 
 def openssl_encrypt(
@@ -52,7 +58,7 @@ def openssl_encrypt(
     iv_hex: str | None = None,
 ) -> bytes:
     if not shutil.which("openssl"):
-        raise RuntimeError("OpenSSL executable was not found.")
+        raise RuntimeError("OpenSSL executable was not found. Please install OpenSSL and add it to PATH.")
 
     with tempfile.TemporaryDirectory() as tmp_dir:
         tmp = Path(tmp_dir)
@@ -80,37 +86,115 @@ def openssl_encrypt(
         return out_file.read_bytes()
 
 
-def main() -> int:
-    ok = True
+def compare_all() -> list[dict[str, str | int]]:
+    rows: list[dict[str, str | int]] = []
 
-    for (key_bits, mode), algorithm in OPENSSL_ALGORITHMS.items():
+    for key_bits in ALL_KEY_SIZES:
         key = TEST_KEYS[key_bits]
-        iv = None if mode == "ECB" else TEST_IV
-        plaintext = (
-            f"AES OpenSSL compatibility test – {key_bits}-bit {mode}."
-            .encode("ascii")
-        )
+        for mode in ALL_MODES:
+            algorithm = OPENSSL_ALGORITHMS[(key_bits, mode)]
+            iv = None if mode == "ECB" else TEST_IV
+            plaintext = (
+                f"AES OpenSSL compatibility test - {key_bits}-bit {mode}. "
+                "This plaintext is used for Task 4 verification."
+            ).encode("ascii")
 
-        project_result = encrypt_bytes(plaintext, key, mode=mode, iv=iv)
-        openssl_result = openssl_encrypt(
-            algorithm,
-            key.hex(),
-            plaintext,
-            None if iv is None else iv.hex(),
-        )
+            openssl_result = openssl_encrypt(
+                algorithm,
+                key.hex(),
+                plaintext,
+                None if iv is None else iv.hex(),
+            )
 
-        matches = project_result.ciphertext == openssl_result
-        ok = ok and matches
-        status = "PASS" if matches else "FAIL"
+            # 1) Byte-level comparison.
+            project_bytes = encrypt_bytes(plaintext, key, mode=mode, iv=iv).ciphertext
+            byte_match = project_bytes == openssl_result
+            rows.append(
+                {
+                    "comparison_type": "bytes",
+                    "key_size_bits": key_bits,
+                    "mode": mode,
+                    "algorithm": algorithm,
+                    "project_output_hex": project_bytes.hex(),
+                    "openssl_output_hex": openssl_result.hex(),
+                    "status": "DAT" if byte_match else "KHONG_DAT",
+                }
+            )
+
+            # 2) File-level comparison. Strip the project header before comparing.
+            with tempfile.TemporaryDirectory() as tmp_dir:
+                tmp = Path(tmp_dir)
+                plain_file = tmp / "plain.bin"
+                project_file = tmp / "project_output.aes"
+                plain_file.write_bytes(plaintext)
+                encrypt_file(plain_file, project_file, key=key, mode=mode, iv=iv)
+                project_payload = project_file.read_bytes()[HEADER_STRUCT.size :]
+
+            file_match = project_payload == openssl_result
+            rows.append(
+                {
+                    "comparison_type": "file_payload_without_header",
+                    "key_size_bits": key_bits,
+                    "mode": mode,
+                    "algorithm": algorithm,
+                    "project_output_hex": project_payload.hex(),
+                    "openssl_output_hex": openssl_result.hex(),
+                    "status": "DAT" if file_match else "KHONG_DAT",
+                }
+            )
+
+    return rows
+
+
+def save_csv(rows: list[dict[str, str | int]], output_path: str | Path) -> Path:
+    output = Path(output_path)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    fieldnames = [
+        "comparison_type",
+        "key_size_bits",
+        "mode",
+        "algorithm",
+        "project_output_hex",
+        "openssl_output_hex",
+        "status",
+    ]
+    with output.open("w", newline="", encoding="utf-8-sig") as f:
+        writer = csv.DictWriter(f, fieldnames=fieldnames)
+        writer.writeheader()
+        writer.writerows(rows)
+    return output
+
+
+def print_table(rows: list[dict[str, str | int]]) -> None:
+    print("| Loai so sanh | Key | Mode | OpenSSL | Ket qua |")
+    print("|---|---:|---|---|---|")
+    for row in rows:
         print(
-            f"[{key_bits}-bit {mode:3s}] {status}"
-            f"  project={project_result.ciphertext.hex()}"
-            f"  openssl={openssl_result.hex()}"
+            f"| {row['comparison_type']} | {row['key_size_bits']} | {row['mode']} | "
+            f"{row['algorithm']} | {row['status']} |"
         )
 
-    print()
-    print("Overall:", "ALL PASS" if ok else "SOME TESTS FAILED")
-    return 0 if ok else 1
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Compare project AES output with OpenSSL.")
+    parser.add_argument("--csv", default="task4_results/openssl_compare_results.csv")
+    return parser.parse_args()
+
+
+def main() -> int:
+    args = parse_args()
+    try:
+        rows = compare_all()
+    except RuntimeError as exc:
+        print(f"OpenSSL comparison could not run: {exc}")
+        return 2
+
+    print_table(rows)
+    csv_path = save_csv(rows, args.csv)
+    all_ok = all(row["status"] == "DAT" for row in rows)
+    print(f"\nSaved results to: {csv_path.resolve()}")
+    print("Overall:", "DAT" if all_ok else "KHONG_DAT")
+    return 0 if all_ok else 1
 
 
 if __name__ == "__main__":

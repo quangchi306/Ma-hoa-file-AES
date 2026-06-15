@@ -104,3 +104,54 @@ Header version 2 co kich thuoc 32 byte:
 - CBC/CFB/OFB can IV ngau nhien va project da tu sinh IV khi ma hoa.
 - File `.akey` co HMAC de phat hien sai mat khau hoac file khoa bi sua.
 - File `.aes` hien chua co HMAC/toan ven toan file. Neu can nang cap bao mat thuc te, nen them Encrypt-then-MAC hoac chuyen sang AES-GCM.
+
+---
+
+## Nhiệm vụ 4: Kiểm thử & Đánh giá
+
+Phần Nhiệm vụ 4 đã được viết tiếp trực tiếp vào project để kiểm tra tính đúng đắn, so sánh với OpenSSL và đo thời gian xử lý.
+
+### File chính của Nhiệm vụ 4
+
+```text
+nhiem_vu_4.py
+```
+
+Chạy toàn bộ:
+
+```bash
+python nhiem_vu_4.py all
+```
+
+Chạy nhanh, bỏ qua benchmark 100MB:
+
+```bash
+python nhiem_vu_4.py all --quick
+```
+
+### Nội dung đã bổ sung
+
+- Test cases kiểm tra mã hóa rồi giải mã phải khôi phục đúng file gốc.
+- Test file văn bản và file nhị phân.
+- Test giải mã sai key phải báo lỗi.
+- So sánh output với OpenSSL trên cùng plaintext, key, IV và mode.
+- So sánh payload file `.aes` với OpenSSL sau khi bỏ header riêng của project.
+- Benchmark thời gian mã hóa/giải mã file 1KB, 1MB và 100MB.
+- Xuất kết quả ra CSV trong thư mục `task4_results`.
+
+### Các file kết quả
+
+```text
+task4_results/task4_summary.txt
+task4_results/benchmark_results.csv
+task4_results/openssl_compare_results.csv
+```
+
+### Báo cáo và hướng dẫn
+
+```text
+HUONG_DAN_CHAY_NHIEM_VU_4.md
+BAO_CAO_NHIEM_VU_4_CHI_TIET.md
+BAO_CAO_NHIEM_VU_4_CHI_TIET.docx
+DANH_SACH_FILE_THEM_VA_SUA.md
+```
