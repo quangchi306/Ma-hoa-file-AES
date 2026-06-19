@@ -6,6 +6,8 @@ import os
 from pathlib import Path
 import tempfile
 from typing import Callable, Optional
+from dataclasses import dataclass, field
+import tarfile
 
 from .aes_engine import (
     BLOCK_MODES,
@@ -245,6 +247,234 @@ def decrypt_file(
     _notify(progress_callback, 100, "Decryption completed.")
     return header
 
+@dataclass
+class BatchItemResult:
+    """Kết quả xử lý một file trong một lô mã hóa/giải mã nhiều file."""
+    input_path: Path
+    output_path: Path | None
+    success: bool
+    error: str | None = None
+
+
+def collect_files_from_paths(paths: list[str | Path], recursive: bool = True) -> list[Path]:
+    collected: list[Path] = []
+    seen: set[Path] = set()
+
+    for raw_path in paths:
+        path = Path(raw_path)
+        if path.is_file():
+            resolved = path.resolve()
+            if resolved not in seen:
+                seen.add(resolved)
+                collected.append(path)
+        elif path.is_dir():
+            pattern = "**/*" if recursive else "*"
+            for sub_path in sorted(path.glob(pattern)):
+                if sub_path.is_file():
+                    resolved = sub_path.resolve()
+                    if resolved not in seen:
+                        seen.add(resolved)
+                        collected.append(sub_path)
+        else:
+            raise FileProcessorError(f"Path does not exist: {path}")
+
+    return collected
+
+
+def encrypt_paths(
+    paths: list[str | Path],
+    output_dir: str | Path,
+    key: bytes,
+    mode: str = "CBC",
+    recursive: bool = True,
+    chunk_size: int = DEFAULT_CHUNK_SIZE,
+    progress_callback: ProgressCallback = None,
+) -> list[BatchItemResult]:
+    output_dir = Path(output_dir)
+    files = collect_files_from_paths(paths, recursive=recursive)
+    if not files:
+        raise FileProcessorError("No files found to encrypt.")
+
+    # Xác định thư mục gốc của mỗi input để giữ cấu trúc tương đối khi ghi output
+    root_dirs = [Path(p) for p in paths if Path(p).is_dir()]
+
+    results: list[BatchItemResult] = []
+    total = len(files)
+
+    for index, file_path in enumerate(files):
+        relative_root = next((root for root in root_dirs if _is_under(file_path, root)), None)
+        if relative_root is not None:
+            relative_path = file_path.resolve().relative_to(relative_root.resolve())
+        else:
+            relative_path = Path(file_path.name)
+
+        target_path = output_dir / relative_path.parent / (relative_path.name + ".aes")
+
+        def item_progress(percent: float, message: str) -> None:
+            overall = ((index + (percent / 100.0)) / total) * 100.0
+            _notify(progress_callback, overall, f"[{index + 1}/{total}] {file_path.name}: {message}")
+
+        try:
+            encrypt_file(
+                input_path=file_path,
+                output_path=target_path,
+                key=key,
+                mode=mode,
+                chunk_size=chunk_size,
+                progress_callback=item_progress,
+            )
+            results.append(BatchItemResult(input_path=file_path, output_path=target_path, success=True))
+        except Exception as exc:
+            results.append(BatchItemResult(input_path=file_path, output_path=None, success=False, error=str(exc)))
+
+    _notify(progress_callback, 100, "Batch encryption completed.")
+    return results
+
+
+def decrypt_paths(
+    paths: list[str | Path],
+    output_dir: str | Path,
+    key: bytes,
+    recursive: bool = True,
+    chunk_size: int = DEFAULT_CHUNK_SIZE,
+    progress_callback: ProgressCallback = None,
+) -> list[BatchItemResult]:
+    output_dir = Path(output_dir)
+    files = collect_files_from_paths(paths, recursive=recursive)
+    if not files:
+        raise FileProcessorError("No files found to decrypt.")
+
+    root_dirs = [Path(p) for p in paths if Path(p).is_dir()]
+
+    results: list[BatchItemResult] = []
+    total = len(files)
+
+    for index, file_path in enumerate(files):
+        relative_root = next((root for root in root_dirs if _is_under(file_path, root)), None)
+        if relative_root is not None:
+            relative_path = file_path.resolve().relative_to(relative_root.resolve())
+        else:
+            relative_path = Path(file_path.name)
+
+        output_name = relative_path.name[:-4] if relative_path.name.lower().endswith(".aes") else relative_path.name + ".dec"
+        target_path = output_dir / relative_path.parent / output_name
+
+        def item_progress(percent: float, message: str) -> None:
+            overall = ((index + (percent / 100.0)) / total) * 100.0
+            _notify(progress_callback, overall, f"[{index + 1}/{total}] {file_path.name}: {message}")
+
+        try:
+            decrypt_file(
+                input_path=file_path,
+                output_path=target_path,
+                key=key,
+                chunk_size=chunk_size,
+                progress_callback=item_progress,
+            )
+            results.append(BatchItemResult(input_path=file_path, output_path=target_path, success=True))
+        except Exception as exc:
+            results.append(BatchItemResult(input_path=file_path, output_path=None, success=False, error=str(exc)))
+
+    _notify(progress_callback, 100, "Batch decryption completed.")
+    return results
+
+
+def _is_under(path: Path, root: Path) -> bool:
+    try:
+        path.resolve().relative_to(root.resolve())
+        return True
+    except ValueError:
+        return False
+
+def _build_tar_from_directory(directory: str | Path) -> Path:
+    """Đóng gói toàn bộ thư mục (kể cả thư mục con rỗng) thành 1 file .tar tạm."""
+    directory = Path(directory)
+    if not directory.is_dir():
+        raise FileProcessorError("Đường dẫn không phải là thư mục.")
+
+    tmp_fd, tmp_name = tempfile.mkstemp(prefix="aes_dir_", suffix=".tar")
+    os.close(tmp_fd)
+    tmp_path = Path(tmp_name)
+
+    with tarfile.open(tmp_path, "w") as tar:
+        tar.add(str(directory), arcname=directory.name)
+
+    return tmp_path
+
+
+def encrypt_directory(
+    input_dir: str | Path,
+    output_path: str | Path,
+    key: bytes,
+    mode: str = "CBC",
+    chunk_size: int = DEFAULT_CHUNK_SIZE,
+    progress_callback: ProgressCallback = None,
+) -> FileHeader:
+    """Đóng gói cả thư mục thành 1 file tar, sau đó mã hóa thành 1 file .aes duy nhất."""
+    input_dir = Path(input_dir)
+    if not input_dir.is_dir():
+        raise FileProcessorError("Input phải là một thư mục.")
+
+    _notify(progress_callback, 0, "Đang đóng gói thư mục...")
+    tar_path = _build_tar_from_directory(input_dir)
+
+    try:
+        def inner_progress(percent: float, message: str) -> None:
+            # 0-10% dành cho đóng gói, 10-100% dành cho mã hóa
+            _notify(progress_callback, 10 + percent * 0.9, message)
+
+        header = encrypt_file(
+            input_path=tar_path,
+            output_path=output_path,
+            key=key,
+            mode=mode,
+            chunk_size=chunk_size,
+            progress_callback=inner_progress,
+        )
+    finally:
+        if tar_path.exists():
+            tar_path.unlink()
+
+    _notify(progress_callback, 100, "Đã mã hóa thư mục thành công.")
+    return header
+
+
+def decrypt_directory(
+    input_path: str | Path,
+    output_dir: str | Path,
+    key: bytes,
+    chunk_size: int = DEFAULT_CHUNK_SIZE,
+    progress_callback: ProgressCallback = None,
+) -> FileHeader:
+    """Giải mã 1 file .aes (được tạo bởi encrypt_directory) rồi giải nén ra thư mục."""
+    output_dir = Path(output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    tmp_fd, tmp_name = tempfile.mkstemp(prefix="aes_dir_dec_", suffix=".tar")
+    os.close(tmp_fd)
+    tar_path = Path(tmp_name)
+
+    try:
+        def inner_progress(percent: float, message: str) -> None:
+            _notify(progress_callback, percent * 0.9, message)
+
+        header = decrypt_file(
+            input_path=input_path,
+            output_path=tar_path,
+            key=key,
+            chunk_size=chunk_size,
+            progress_callback=inner_progress,
+        )
+
+        _notify(progress_callback, 95, "Đang giải nén thư mục...")
+        with tarfile.open(tar_path, "r") as tar:
+            tar.extractall(str(output_dir), filter="data")
+    finally:
+        if tar_path.exists():
+            tar_path.unlink()
+
+    _notify(progress_callback, 100, "Đã giải mã và giải nén thư mục thành công.")
+    return header
 
 __all__ = [
     "DEFAULT_CHUNK_SIZE",
@@ -262,4 +492,10 @@ __all__ = [
     "inspect_encrypted_file",
     "encrypt_file",
     "decrypt_file",
+    "collect_files_from_paths",
+    "encrypt_paths",
+    "decrypt_paths",
+    "encrypt_directory",   
+    "decrypt_directory",  
+    "BatchItemResult",
 ]

@@ -394,6 +394,7 @@ import os
 from pathlib import Path
 import tempfile
 from typing import Callable, Optional
+from dataclasses import dataclass, field
 
 from .aes_engine import (
     BLOCK_MODES,
@@ -633,6 +634,144 @@ def decrypt_file(
     _notify(progress_callback, 100, "Decryption completed.")
     return header
 
+@dataclass
+class BatchItemResult:
+    """Káº¿t quáº£ xá»­ lÃ½ má»™t file trong má»™t lÃ´ mÃ£ hÃ³a/giáº£i mÃ£ nhiá»u file."""
+    input_path: Path
+    output_path: Path | None
+    success: bool
+    error: str | None = None
+
+
+def collect_files_from_paths(paths: list[str | Path], recursive: bool = True) -> list[Path]:
+    collected: list[Path] = []
+    seen: set[Path] = set()
+
+    for raw_path in paths:
+        path = Path(raw_path)
+        if path.is_file():
+            resolved = path.resolve()
+            if resolved not in seen:
+                seen.add(resolved)
+                collected.append(path)
+        elif path.is_dir():
+            pattern = "**/*" if recursive else "*"
+            for sub_path in sorted(path.glob(pattern)):
+                if sub_path.is_file():
+                    resolved = sub_path.resolve()
+                    if resolved not in seen:
+                        seen.add(resolved)
+                        collected.append(sub_path)
+        else:
+            raise FileProcessorError(f"Path does not exist: {path}")
+
+    return collected
+
+
+def encrypt_paths(
+    paths: list[str | Path],
+    output_dir: str | Path,
+    key: bytes,
+    mode: str = "CBC",
+    recursive: bool = True,
+    chunk_size: int = DEFAULT_CHUNK_SIZE,
+    progress_callback: ProgressCallback = None,
+) -> list[BatchItemResult]:
+    output_dir = Path(output_dir)
+    files = collect_files_from_paths(paths, recursive=recursive)
+    if not files:
+        raise FileProcessorError("No files found to encrypt.")
+
+    # XÃ¡c Ä‘á»‹nh thÆ° má»¥c gá»‘c cá»§a má»—i input Ä‘á»ƒ giá»¯ cáº¥u trÃºc tÆ°Æ¡ng Ä‘á»‘i khi ghi output
+    root_dirs = [Path(p) for p in paths if Path(p).is_dir()]
+
+    results: list[BatchItemResult] = []
+    total = len(files)
+
+    for index, file_path in enumerate(files):
+        relative_root = next((root for root in root_dirs if _is_under(file_path, root)), None)
+        if relative_root is not None:
+            relative_path = file_path.resolve().relative_to(relative_root.resolve())
+        else:
+            relative_path = Path(file_path.name)
+
+        target_path = output_dir / relative_path.parent / (relative_path.name + ".aes")
+
+        def item_progress(percent: float, message: str) -> None:
+            overall = ((index + (percent / 100.0)) / total) * 100.0
+            _notify(progress_callback, overall, f"[{index + 1}/{total}] {file_path.name}: {message}")
+
+        try:
+            encrypt_file(
+                input_path=file_path,
+                output_path=target_path,
+                key=key,
+                mode=mode,
+                chunk_size=chunk_size,
+                progress_callback=item_progress,
+            )
+            results.append(BatchItemResult(input_path=file_path, output_path=target_path, success=True))
+        except Exception as exc:
+            results.append(BatchItemResult(input_path=file_path, output_path=None, success=False, error=str(exc)))
+
+    _notify(progress_callback, 100, "Batch encryption completed.")
+    return results
+
+
+def decrypt_paths(
+    paths: list[str | Path],
+    output_dir: str | Path,
+    key: bytes,
+    recursive: bool = True,
+    chunk_size: int = DEFAULT_CHUNK_SIZE,
+    progress_callback: ProgressCallback = None,
+) -> list[BatchItemResult]:
+    output_dir = Path(output_dir)
+    files = collect_files_from_paths(paths, recursive=recursive)
+    if not files:
+        raise FileProcessorError("No files found to decrypt.")
+
+    root_dirs = [Path(p) for p in paths if Path(p).is_dir()]
+
+    results: list[BatchItemResult] = []
+    total = len(files)
+
+    for index, file_path in enumerate(files):
+        relative_root = next((root for root in root_dirs if _is_under(file_path, root)), None)
+        if relative_root is not None:
+            relative_path = file_path.resolve().relative_to(relative_root.resolve())
+        else:
+            relative_path = Path(file_path.name)
+
+        output_name = relative_path.name[:-4] if relative_path.name.lower().endswith(".aes") else relative_path.name + ".dec"
+        target_path = output_dir / relative_path.parent / output_name
+
+        def item_progress(percent: float, message: str) -> None:
+            overall = ((index + (percent / 100.0)) / total) * 100.0
+            _notify(progress_callback, overall, f"[{index + 1}/{total}] {file_path.name}: {message}")
+
+        try:
+            decrypt_file(
+                input_path=file_path,
+                output_path=target_path,
+                key=key,
+                chunk_size=chunk_size,
+                progress_callback=item_progress,
+            )
+            results.append(BatchItemResult(input_path=file_path, output_path=target_path, success=True))
+        except Exception as exc:
+            results.append(BatchItemResult(input_path=file_path, output_path=None, success=False, error=str(exc)))
+
+    _notify(progress_callback, 100, "Batch decryption completed.")
+    return results
+
+
+def _is_under(path: Path, root: Path) -> bool:
+    try:
+        path.resolve().relative_to(root.resolve())
+        return True
+    except ValueError:
+        return False
 
 __all__ = [
     "DEFAULT_CHUNK_SIZE",
@@ -650,6 +789,10 @@ __all__ = [
     "inspect_encrypted_file",
     "encrypt_file",
     "decrypt_file",
+    "collect_files_from_paths",
+    "encrypt_paths",
+    "decrypt_paths",
+    "BatchItemResult",
 ]
 
 
@@ -886,10 +1029,16 @@ __all__ = [
 === D:\TÀI LIỆU ĐH\Năm 3 - kì 2\Mật mã học CS\CuoiKi\aes_file_encryptor_restructured_cfb_ofb\aes_file_encryptor\scripts\benchmark.py ===
 from __future__ import annotations
 
-"""Benchmark encryption/decryption time for 1KB, 1MB, and 100MB files."""
+"""Benchmark encryption/decryption time for Task 4.
+
+This script creates test files with sizes 1KB, 1MB, and 100MB,
+then measures AES file encryption/decryption time. It also verifies
+that the decrypted output is identical to the original file by SHA-256.
+"""
 
 import argparse
 import csv
+import hashlib
 from pathlib import Path
 import sys
 import tempfile
@@ -907,48 +1056,94 @@ SIZES = [
     ("1MB", 1 * 1024 * 1024),
     ("100MB", 100 * 1024 * 1024),
 ]
-DEFAULT_MODES = ("CBC", "CFB", "OFB", "ECB")
+QUICK_SIZES = [
+    ("1KB", 1 * 1024),
+    ("1MB", 1 * 1024 * 1024),
+]
+DEFAULT_MODES = ("CBC",)
+DEFAULT_KEY_SIZE_BITS = 128
+DEFAULT_KEY_HEX = "00112233445566778899aabbccddeeff"
+DEFAULT_IV_HEX = "0102030405060708090a0b0c0d0e0f10"
 
 
 def _create_test_file(path: Path, size: int) -> None:
-    chunk = b"A" * (1024 * 1024)
+    """Create a deterministic binary file of exactly `size` bytes."""
+    if path.exists() and path.stat().st_size == size:
+        return
+
+    pattern = bytes(range(256)) * 4096  # 1MB pattern
     remaining = size
     with path.open("wb") as f:
         while remaining > 0:
-            piece = chunk[: min(len(chunk), remaining)]
+            piece = pattern[: min(len(pattern), remaining)]
             f.write(piece)
             remaining -= len(piece)
 
 
+def _sha256_file(path: Path, chunk_size: int = 1024 * 1024) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as f:
+        while True:
+            chunk = f.read(chunk_size)
+            if not chunk:
+                break
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
 def run_benchmark(
     modes: tuple[str, ...] = DEFAULT_MODES,
-    key_size_bits: int = 256,
+    key_size_bits: int = DEFAULT_KEY_SIZE_BITS,
+    quick: bool = False,
+    work_dir: str | Path | None = None,
 ) -> list[dict[str, str | float | int]]:
+    """Run benchmark and return rows for report/CSV."""
     results: list[dict[str, str | float | int]] = []
     normalized_modes = tuple(mode.upper() for mode in modes)
     for mode in normalized_modes:
         if mode not in VALID_AES_MODES:
             raise ValueError(f"Unsupported mode: {mode}")
 
-    with tempfile.TemporaryDirectory(prefix="aes_bench_") as tmp_dir:
-        tmp = Path(tmp_dir)
+    sizes = QUICK_SIZES if quick else SIZES
+
+    # Use a deterministic fixed key/IV for report reproducibility.
+    if key_size_bits == 128:
+        key = bytes.fromhex(DEFAULT_KEY_HEX)
+    else:
+        key = generate_random_key(key_size_bits)
+    fixed_iv = bytes.fromhex(DEFAULT_IV_HEX)
+
+    temp_context = tempfile.TemporaryDirectory(prefix="aes_task4_bench_") if work_dir is None else None
+    base_dir = Path(temp_context.name if temp_context is not None else work_dir)  # type: ignore[arg-type]
+    base_dir.mkdir(parents=True, exist_ok=True)
+
+    try:
         for mode in normalized_modes:
-            key = generate_random_key(key_size_bits)
-            for label, size in SIZES:
-                plain_path = tmp / f"{label}_{mode}.bin"
-                enc_path = tmp / f"{label}_{mode}.bin.aes"
-                dec_path = tmp / f"{label}_{mode}.bin.dec"
+            for label, size in sizes:
+                plain_path = base_dir / f"input_{label}_{mode}.bin"
+                enc_path = base_dir / f"input_{label}_{mode}.bin.aes"
+                dec_path = base_dir / f"input_{label}_{mode}_decrypted.bin"
                 _create_test_file(plain_path, size)
 
+                original_hash = _sha256_file(plain_path)
+
                 t0 = time.perf_counter()
-                encrypt_file(plain_path, enc_path, key=key, mode=mode)
+                encrypt_file(
+                    plain_path,
+                    enc_path,
+                    key=key,
+                    mode=mode,
+                    iv=None if mode == "ECB" else fixed_iv,
+                )
                 t1 = time.perf_counter()
 
                 t2 = time.perf_counter()
                 decrypt_file(enc_path, dec_path, key=key)
                 t3 = time.perf_counter()
 
-                if dec_path.read_bytes() != plain_path.read_bytes():
+                decrypted_hash = _sha256_file(dec_path)
+                restored = original_hash == decrypted_hash
+                if not restored:
                     raise RuntimeError(f"Benchmark roundtrip failed for {label} {mode}.")
 
                 results.append(
@@ -959,57 +1154,67 @@ def run_benchmark(
                         "key_size_bits": key_size_bits,
                         "encrypt_seconds": round(t1 - t0, 6),
                         "decrypt_seconds": round(t3 - t2, 6),
+                        "original_sha256": original_hash,
+                        "decrypted_sha256": decrypted_hash,
+                        "restore_status": "DAT" if restored else "KHONG_DAT",
                     }
                 )
+    finally:
+        if temp_context is not None:
+            temp_context.cleanup()
 
     return results
 
 
-def save_csv(results: list[dict[str, str | float | int]], output_path: str | Path = "benchmark_results.csv") -> Path:
+def save_csv(results: list[dict[str, str | float | int]], output_path: str | Path = "task4_results/benchmark_results.csv") -> Path:
     output = Path(output_path)
-    with output.open("w", newline="", encoding="utf-8") as f:
-        writer = csv.DictWriter(
-            f,
-            fieldnames=[
-                "file_size_label",
-                "file_size_bytes",
-                "mode",
-                "key_size_bits",
-                "encrypt_seconds",
-                "decrypt_seconds",
-            ],
-        )
+    output.parent.mkdir(parents=True, exist_ok=True)
+    fieldnames = [
+        "file_size_label",
+        "file_size_bytes",
+        "mode",
+        "key_size_bits",
+        "encrypt_seconds",
+        "decrypt_seconds",
+        "original_sha256",
+        "decrypted_sha256",
+        "restore_status",
+    ]
+    with output.open("w", newline="", encoding="utf-8-sig") as f:
+        writer = csv.DictWriter(f, fieldnames=fieldnames)
         writer.writeheader()
         writer.writerows(results)
     return output
 
 
 def print_markdown_table(results: list[dict[str, str | float | int]]) -> None:
-    print("| File size | Mode | Key size | Encrypt (s) | Decrypt (s) |")
-    print("|---|---:|---:|---:|---:|")
+    print("| Kich thuoc file | Mode | Do dai khoa | Ma hoa (s) | Giai ma (s) | Ket qua |")
+    print("|---|---|---:|---:|---:|---|")
     for row in results:
         print(
             f"| {row['file_size_label']} | {row['mode']} | {row['key_size_bits']} | "
-            f"{row['encrypt_seconds']} | {row['decrypt_seconds']} |"
+            f"{row['encrypt_seconds']} | {row['decrypt_seconds']} | {row['restore_status']} |"
         )
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Benchmark AES file encryption modes.")
+    parser = argparse.ArgumentParser(description="Task 4 benchmark for AES file encryption.")
     parser.add_argument(
         "--modes",
         nargs="+",
         default=list(DEFAULT_MODES),
-        help="AES modes to benchmark: ECB CBC CFB OFB",
+        help="AES modes to benchmark: ECB CBC CFB OFB. Default: CBC.",
     )
-    parser.add_argument("--key-size", type=int, default=256, choices=(128, 192, 256))
-    parser.add_argument("--csv", default="benchmark_results.csv")
+    parser.add_argument("--key-size", type=int, default=DEFAULT_KEY_SIZE_BITS, choices=(128, 192, 256))
+    parser.add_argument("--csv", default="task4_results/benchmark_results.csv")
+    parser.add_argument("--quick", action="store_true", help="Skip 100MB benchmark for fast local checking.")
+    parser.add_argument("--work-dir", default=None, help="Optional directory to keep generated test files.")
     return parser.parse_args()
 
 
 if __name__ == "__main__":
     args = parse_args()
-    data = run_benchmark(tuple(args.modes), args.key_size)
+    data = run_benchmark(tuple(args.modes), args.key_size, quick=args.quick, work_dir=args.work_dir)
     print_markdown_table(data)
     csv_path = save_csv(data, args.csv)
     print(f"\nSaved results to: {csv_path.resolve()}")
@@ -1018,8 +1223,17 @@ if __name__ == "__main__":
 === D:\TÀI LIỆU ĐH\Năm 3 - kì 2\Mật mã học CS\CuoiKi\aes_file_encryptor_restructured_cfb_ofb\aes_file_encryptor\scripts\openssl_compare.py ===
 from __future__ import annotations
 
-"""Compare project AES byte encryption with OpenSSL for ECB/CBC/CFB/OFB."""
+"""Compare AES output of this project with OpenSSL for Task 4.
 
+Two comparisons are performed:
+1. Byte-level encryption from core.aes_engine.encrypt_bytes().
+2. File-level encryption from core.file_processor.encrypt_file().
+   Because the project .aes file contains a 32-byte custom header,
+   the header is removed before comparing ciphertext with OpenSSL.
+"""
+
+import argparse
+import csv
 from pathlib import Path
 import shutil
 import subprocess
@@ -1031,18 +1245,43 @@ if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
 from core.aes_engine import encrypt_bytes
+from core.file_format import HEADER_STRUCT
+from core.file_processor import encrypt_file
 
-OPENSSL_ALGORITHMS = {
-    "ECB": "aes-128-ecb",
-    "CBC": "aes-128-cbc",
-    "CFB": "aes-128-cfb",
-    "OFB": "aes-128-ofb",
+OPENSSL_ALGORITHMS: dict[tuple[int, str], str] = {
+    (128, "ECB"): "aes-128-ecb",
+    (128, "CBC"): "aes-128-cbc",
+    (128, "CFB"): "aes-128-cfb",
+    (128, "OFB"): "aes-128-ofb",
+    (192, "ECB"): "aes-192-ecb",
+    (192, "CBC"): "aes-192-cbc",
+    (192, "CFB"): "aes-192-cfb",
+    (192, "OFB"): "aes-192-ofb",
+    (256, "ECB"): "aes-256-ecb",
+    (256, "CBC"): "aes-256-cbc",
+    (256, "CFB"): "aes-256-cfb",
+    (256, "OFB"): "aes-256-ofb",
 }
 
+TEST_KEYS: dict[int, bytes] = {
+    128: bytes.fromhex("00112233445566778899aabbccddeeff"),
+    192: bytes.fromhex("00112233445566778899aabbccddeeff0011223344556677"),
+    256: bytes.fromhex("00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"),
+}
 
-def openssl_encrypt(algorithm: str, key_hex: str, plaintext: bytes, iv_hex: str | None = None) -> bytes:
+TEST_IV = bytes.fromhex("0102030405060708090a0b0c0d0e0f10")
+ALL_MODES = ("ECB", "CBC", "CFB", "OFB")
+ALL_KEY_SIZES = (128, 192, 256)
+
+
+def openssl_encrypt(
+    algorithm: str,
+    key_hex: str,
+    plaintext: bytes,
+    iv_hex: str | None = None,
+) -> bytes:
     if not shutil.which("openssl"):
-        raise RuntimeError("OpenSSL executable was not found.")
+        raise RuntimeError("OpenSSL executable was not found. Please install OpenSSL and add it to PATH.")
 
     with tempfile.TemporaryDirectory() as tmp_dir:
         tmp = Path(tmp_dir)
@@ -1070,39 +1309,141 @@ def openssl_encrypt(algorithm: str, key_hex: str, plaintext: bytes, iv_hex: str 
         return out_file.read_bytes()
 
 
-def main() -> int:
-    key = bytes.fromhex("00112233445566778899aabbccddeeff")
-    iv = bytes.fromhex("0102030405060708090a0b0c0d0e0f10")
-    ok = True
+def compare_all() -> list[dict[str, str | int]]:
+    rows: list[dict[str, str | int]] = []
 
-    for mode, algorithm in OPENSSL_ALGORITHMS.items():
-        plaintext = f"AES OpenSSL compatibility test for {mode}.".encode("ascii")
-        project_result = encrypt_bytes(plaintext, key, mode=mode, iv=None if mode == "ECB" else iv)
-        openssl_result = openssl_encrypt(
-            algorithm,
-            key.hex(),
-            plaintext,
-            None if mode == "ECB" else iv.hex(),
+    for key_bits in ALL_KEY_SIZES:
+        key = TEST_KEYS[key_bits]
+        for mode in ALL_MODES:
+            algorithm = OPENSSL_ALGORITHMS[(key_bits, mode)]
+            iv = None if mode == "ECB" else TEST_IV
+            plaintext = (
+                f"AES OpenSSL compatibility test - {key_bits}-bit {mode}. "
+                "This plaintext is used for Task 4 verification."
+            ).encode("ascii")
+
+            openssl_result = openssl_encrypt(
+                algorithm,
+                key.hex(),
+                plaintext,
+                None if iv is None else iv.hex(),
+            )
+
+            # 1) Byte-level comparison.
+            project_bytes = encrypt_bytes(plaintext, key, mode=mode, iv=iv).ciphertext
+            byte_match = project_bytes == openssl_result
+            rows.append(
+                {
+                    "comparison_type": "bytes",
+                    "key_size_bits": key_bits,
+                    "mode": mode,
+                    "algorithm": algorithm,
+                    "project_output_hex": project_bytes.hex(),
+                    "openssl_output_hex": openssl_result.hex(),
+                    "status": "DAT" if byte_match else "KHONG_DAT",
+                }
+            )
+
+            # 2) File-level comparison. Strip the project header before comparing.
+            with tempfile.TemporaryDirectory() as tmp_dir:
+                tmp = Path(tmp_dir)
+                plain_file = tmp / "plain.bin"
+                project_file = tmp / "project_output.aes"
+                plain_file.write_bytes(plaintext)
+                encrypt_file(plain_file, project_file, key=key, mode=mode, iv=iv)
+                project_payload = project_file.read_bytes()[HEADER_STRUCT.size :]
+
+            file_match = project_payload == openssl_result
+            rows.append(
+                {
+                    "comparison_type": "file_payload_without_header",
+                    "key_size_bits": key_bits,
+                    "mode": mode,
+                    "algorithm": algorithm,
+                    "project_output_hex": project_payload.hex(),
+                    "openssl_output_hex": openssl_result.hex(),
+                    "status": "DAT" if file_match else "KHONG_DAT",
+                }
+            )
+
+    return rows
+
+
+def save_csv(rows: list[dict[str, str | int]], output_path: str | Path) -> Path:
+    output = Path(output_path)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    fieldnames = [
+        "comparison_type",
+        "key_size_bits",
+        "mode",
+        "algorithm",
+        "project_output_hex",
+        "openssl_output_hex",
+        "status",
+    ]
+    with output.open("w", newline="", encoding="utf-8-sig") as f:
+        writer = csv.DictWriter(f, fieldnames=fieldnames)
+        writer.writeheader()
+        writer.writerows(rows)
+    return output
+
+
+def print_table(rows: list[dict[str, str | int]]) -> None:
+    print("| Loai so sanh | Key | Mode | OpenSSL | Ket qua |")
+    print("|---|---:|---|---|---|")
+    for row in rows:
+        print(
+            f"| {row['comparison_type']} | {row['key_size_bits']} | {row['mode']} | "
+            f"{row['algorithm']} | {row['status']} |"
         )
-        matches = project_result.ciphertext == openssl_result
-        ok = ok and matches
-        status = "PASS" if matches else "FAIL"
-        print(f"{mode}: {status} project={project_result.ciphertext.hex()} openssl={openssl_result.hex()}")
 
-    return 0 if ok else 1
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Compare project AES output with OpenSSL.")
+    parser.add_argument("--csv", default="task4_results/openssl_compare_results.csv")
+    return parser.parse_args()
+
+
+def main() -> int:
+    args = parse_args()
+    try:
+        rows = compare_all()
+    except RuntimeError as exc:
+        print(f"OpenSSL comparison could not run: {exc}")
+        return 2
+
+    print_table(rows)
+    csv_path = save_csv(rows, args.csv)
+    all_ok = all(row["status"] == "DAT" for row in rows)
+    print(f"\nSaved results to: {csv_path.resolve()}")
+    print("Overall:", "DAT" if all_ok else "KHONG_DAT")
+    return 0 if all_ok else 1
 
 
 if __name__ == "__main__":
     raise SystemExit(main())
 
 
+=== D:\TÀI LIỆU ĐH\Năm 3 - kì 2\Mật mã học CS\CuoiKi\aes_file_encryptor_restructured_cfb_ofb\aes_file_encryptor\task4_results\task4_summary.txt ===
+BAO CAO TOM TAT NHIEM VU 4
+Thoi gian chay: 2026-06-15 20:04:29
+
+Test cases: DAT
+OpenSSL comparison: DAT
+Benchmark: DAT
+
+Ket luan chung: DAT
+
+
 === D:\TÀI LIỆU ĐH\Năm 3 - kì 2\Mật mã học CS\CuoiKi\aes_file_encryptor_restructured_cfb_ofb\aes_file_encryptor\tests\test_backend.py ===
 from __future__ import annotations
 
+import filecmp
+import hashlib
+from pathlib import Path
 import shutil
 import subprocess
 import tempfile
-from pathlib import Path
 import unittest
 
 from core.aes_engine import (
@@ -1128,6 +1469,19 @@ from core.key_manager import AuthenticationError, load_protected_key, save_prote
 ALL_MODES = ("ECB", "CBC", "CFB", "OFB")
 ALL_KEY_SIZES = (128, 192, 256)
 EDGE_SIZES = (0, 1, 15, 16, 17, 64, 1000)
+TASK4_KEY_128 = bytes.fromhex("00112233445566778899aabbccddeeff")
+TASK4_IV = bytes.fromhex("0102030405060708090a0b0c0d0e0f10")
+
+
+def sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as f:
+        while True:
+            chunk = f.read(1024 * 1024)
+            if not chunk:
+                break
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 class AESByteTests(unittest.TestCase):
@@ -1248,8 +1602,74 @@ class FileProcessorTests(unittest.TestCase):
             self.assertEqual(dec.name, "note.txt")
 
 
+class Task4CorrectnessTests(unittest.TestCase):
+    def test_encrypt_then_decrypt_restore_original_text_file(self) -> None:
+        """Task 4: encrypt then decrypt must restore the original file exactly."""
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tmp = Path(tmp_dir)
+            plain = tmp / "original.txt"
+            enc = tmp / "original.txt.aes"
+            dec = tmp / "original_decrypted.txt"
+            plain.write_bytes(b"Task 4 correctness test for AES file encryption.\n" * 50)
+
+            encrypt_file(plain, enc, key=TASK4_KEY_128, mode="CBC", iv=TASK4_IV)
+            decrypt_file(enc, dec, key=TASK4_KEY_128)
+
+            self.assertTrue(filecmp.cmp(plain, dec, shallow=False))
+            self.assertEqual(sha256_file(plain), sha256_file(dec))
+
+    def test_encrypt_then_decrypt_restore_original_binary_file(self) -> None:
+        """Task 4: binary data must also be restored correctly."""
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tmp = Path(tmp_dir)
+            plain = tmp / "binary.bin"
+            enc = tmp / "binary.bin.aes"
+            dec = tmp / "binary_decrypted.bin"
+            plain.write_bytes(bytes(range(256)) * 100)
+
+            encrypt_file(plain, enc, key=TASK4_KEY_128, mode="CBC", iv=TASK4_IV)
+            decrypt_file(enc, dec, key=TASK4_KEY_128)
+
+            self.assertEqual(sha256_file(plain), sha256_file(dec))
+
+    def test_wrong_key_should_not_restore_file(self) -> None:
+        """Task 4: decrypting with a wrong key must fail for CBC because padding is invalid."""
+        wrong_key = bytes.fromhex("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tmp = Path(tmp_dir)
+            plain = tmp / "secret.txt"
+            enc = tmp / "secret.txt.aes"
+            dec = tmp / "secret_decrypted.txt"
+            plain.write_bytes(b"Secret data for wrong-key test.")
+
+            encrypt_file(plain, enc, key=TASK4_KEY_128, mode="CBC", iv=TASK4_IV)
+            with self.assertRaises(Exception):
+                decrypt_file(enc, dec, key=wrong_key)
+
+
 @unittest.skipUnless(shutil.which("openssl"), "OpenSSL not available")
 class OpenSSLCompatibilityTests(unittest.TestCase):
+    OPENSSL_ALGORITHMS: dict[tuple[int, str], str] = {
+        (128, "ECB"): "aes-128-ecb",
+        (128, "CBC"): "aes-128-cbc",
+        (128, "CFB"): "aes-128-cfb",
+        (128, "OFB"): "aes-128-ofb",
+        (192, "ECB"): "aes-192-ecb",
+        (192, "CBC"): "aes-192-cbc",
+        (192, "CFB"): "aes-192-cfb",
+        (192, "OFB"): "aes-192-ofb",
+        (256, "ECB"): "aes-256-ecb",
+        (256, "CBC"): "aes-256-cbc",
+        (256, "CFB"): "aes-256-cfb",
+        (256, "OFB"): "aes-256-ofb",
+    }
+
+    TEST_KEYS: dict[int, bytes] = {
+        128: bytes.fromhex("00112233445566778899aabbccddeeff"),
+        192: bytes.fromhex("00112233445566778899aabbccddeeff0011223344556677"),
+        256: bytes.fromhex("00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"),
+    }
+
     def _openssl_encrypt(self, algorithm: str, key_hex: str, plaintext: bytes, iv_hex: str | None = None) -> bytes:
         with tempfile.TemporaryDirectory() as tmp_dir:
             tmp = Path(tmp_dir)
@@ -1277,25 +1697,48 @@ class OpenSSLCompatibilityTests(unittest.TestCase):
                 self.fail(f"OpenSSL failed: {result.stderr}")
             return out_file.read_bytes()
 
-    def test_all_modes_match_openssl(self) -> None:
-        key = bytes.fromhex("00112233445566778899aabbccddeeff")
-        iv = bytes.fromhex("0102030405060708090a0b0c0d0e0f10")
-        cases = (
-            ("ECB", "aes-128-ecb", None),
-            ("CBC", "aes-128-cbc", iv),
-            ("CFB", "aes-128-cfb", iv),
-            ("OFB", "aes-128-ofb", iv),
-        )
-        for mode, algorithm, case_iv in cases:
-            plaintext = f"AES interoperability test for {mode} mode.".encode("ascii")
-            ours = encrypt_bytes(plaintext, key, mode=mode, iv=case_iv)
-            theirs = self._openssl_encrypt(
+    def test_bytes_output_matches_openssl_all_modes_and_key_sizes(self) -> None:
+        """Task 4: byte-level AES output must match OpenSSL for the same key/IV."""
+        for key_bits in ALL_KEY_SIZES:
+            key = self.TEST_KEYS[key_bits]
+            for mode in ALL_MODES:
+                algorithm = self.OPENSSL_ALGORITHMS[(key_bits, mode)]
+                iv = None if mode == "ECB" else TASK4_IV
+                plaintext = (
+                    f"AES interoperability test - {key_bits}-bit {mode} mode."
+                ).encode("ascii")
+                ours = encrypt_bytes(plaintext, key, mode=mode, iv=iv)
+                theirs = self._openssl_encrypt(
+                    algorithm,
+                    key.hex(),
+                    plaintext,
+                    None if iv is None else iv.hex(),
+                )
+                self.assertEqual(ours.ciphertext, theirs, msg=f"Mismatch at key_bits={key_bits}, mode={mode}")
+
+    def test_file_payload_matches_openssl_after_removing_project_header(self) -> None:
+        """Task 4: encrypted file payload must match OpenSSL after removing the project header."""
+        key = self.TEST_KEYS[128]
+        plaintext = b"File-level OpenSSL comparison for Task 4."
+        for mode in ALL_MODES:
+            algorithm = self.OPENSSL_ALGORITHMS[(128, mode)]
+            iv = None if mode == "ECB" else TASK4_IV
+            openssl_payload = self._openssl_encrypt(
                 algorithm,
                 key.hex(),
                 plaintext,
-                None if case_iv is None else case_iv.hex(),
+                None if iv is None else iv.hex(),
             )
-            self.assertEqual(ours.ciphertext, theirs)
+
+            with tempfile.TemporaryDirectory() as tmp_dir:
+                tmp = Path(tmp_dir)
+                plain = tmp / "plain.bin"
+                enc = tmp / "project_output.aes"
+                plain.write_bytes(plaintext)
+                encrypt_file(plain, enc, key=key, mode=mode, iv=iv)
+                project_payload = enc.read_bytes()[HEADER_STRUCT.size:]
+
+            self.assertEqual(project_payload, openssl_payload, msg=f"File payload mismatch at mode={mode}")
 
 
 if __name__ == "__main__":
@@ -1306,14 +1749,36 @@ if __name__ == "__main__":
 from __future__ import annotations
 
 import threading
-import traceback
 from pathlib import Path
 import tkinter as tk
 from tkinter import filedialog, messagebox, simpledialog, ttk
 
-from core.aes_engine import generate_random_key, parse_user_key
-from core.file_processor import decrypt_file, encrypt_file, inspect_encrypted_file, suggest_decrypted_output_path, suggest_encrypted_output_path
-from core.key_manager import AuthenticationError, load_protected_key, save_protected_key
+from core.aes_engine import (
+    AESError,
+    InvalidKeyLengthError,
+    InvalidModeError,
+    InvalidPaddingError,
+    generate_random_key,
+    parse_user_key,
+)
+from core.file_processor import (
+    FileProcessorError,
+    decrypt_file,
+    decrypt_paths,
+    encrypt_file,
+    encrypt_paths,
+    inspect_encrypted_file,
+    suggest_decrypted_output_path,
+    suggest_encrypted_output_path,
+)
+from core.file_format import FileFormatError
+from core.key_manager import (
+    AuthenticationError,
+    KeyFileFormatError,
+    KeyManagerError,
+    load_protected_key,
+    save_protected_key,
+)
 
 
 class AESFileApp:
@@ -1322,6 +1787,7 @@ class AESFileApp:
         self.root.title("AES File Encryptor")
         self.root.geometry("760x420")
         self.root.minsize(720, 400)
+        self.selected_paths: list[Path] = []
 
         self.file_path_var = tk.StringVar()
         self.mode_var = tk.StringVar(value="CBC")
@@ -1352,6 +1818,10 @@ class AESFileApp:
         self.file_entry.grid(row=0, column=1, sticky="ew", padx=8, pady=8)
         self.browse_button = ttk.Button(container, text="Chá»n file...", command=self._choose_file)
         self.browse_button.grid(row=0, column=2, sticky="ew", padx=8, pady=8)
+        self.browse_multi_button = ttk.Button(container, text="Chá»n nhiá»u file...", command=self._choose_multiple_files)
+        self.browse_multi_button.grid(row=0, column=3, sticky="ew", padx=4, pady=8)
+        self.browse_folder_button = ttk.Button(container, text="Chá»n thÆ° má»¥c...", command=self._choose_folder)
+        self.browse_folder_button.grid(row=0, column=4, sticky="ew", padx=4, pady=8)
 
         ttk.Label(container, text="Cháº¿ Ä‘á»™ AES:").grid(row=1, column=0, sticky="w", padx=8, pady=8)
         self.mode_combo = ttk.Combobox(container, textvariable=self.mode_var, values=["CBC", "CFB", "OFB", "ECB"], state="readonly")
@@ -1405,7 +1875,7 @@ class AESFileApp:
         self.key_input_var.trace_add("write", lambda *_: self._update_action_states())
 
     def _update_action_states(self) -> None:
-        has_file = bool(self.file_path_var.get().strip())
+        has_file = bool(self.selected_paths)
         has_key = bool(self.key_input_var.get().strip())
         can_run = (not self.is_busy) and has_file and has_key
         self.encrypt_button.configure(state="normal" if can_run else "disabled")
@@ -1431,9 +1901,24 @@ class AESFileApp:
     def _choose_file(self) -> None:
         path = filedialog.askopenfilename(title="Chá»n file cáº§n xá»­ lÃ½")
         if path:
+            self.selected_paths = [Path(path)]
             self.file_path_var.set(path)
-            self.status_var.set("Da chon file.")
+            self.status_var.set("ÄÃ£ chá»n file.")
             self._inspect_source_file()
+    
+    def _choose_multiple_files(self) -> None:
+        paths = filedialog.askopenfilenames(title="Chá»n nhiá»u file cáº§n xá»­ lÃ½")
+        if paths:
+            self.selected_paths = [Path(p) for p in paths]
+            self.file_path_var.set(f"{len(self.selected_paths)} file Ä‘Ã£ chá»n")
+            self.status_var.set(f"ÄÃ£ chá»n {len(self.selected_paths)} file.")
+
+    def _choose_folder(self) -> None:
+        path = filedialog.askdirectory(title="Chá»n thÆ° má»¥c cáº§n xá»­ lÃ½")
+        if path:
+            self.selected_paths = [Path(path)]
+            self.file_path_var.set(f"ThÆ° má»¥c: {path}")
+            self.status_var.set("ÄÃ£ chá»n thÆ° má»¥c.")
 
     def _inspect_source_file(self) -> None:
         path_text = self.file_path_var.get().strip()
@@ -1536,32 +2021,62 @@ class AESFileApp:
             messagebox.showerror("KhÃ³a khÃ´ng há»£p lá»‡", str(exc))
             return
 
-        input_path = Path(self.file_path_var.get())
-        if not input_path.exists():
-            messagebox.showerror("Lá»—i", "File Ä‘áº§u vÃ o khÃ´ng tá»“n táº¡i.")
-            return
-
-        output_path = filedialog.asksaveasfilename(
-            title="LÆ°u file mÃ£ hÃ³a",
-            initialfile=Path(self._default_encrypt_output(input_path)).name,
-            defaultextension=".aes",
-            filetypes=[("AES encrypted file", "*.aes"), ("All files", "*.*")],
-        )
-        if not output_path:
+        if not self.selected_paths:
+            messagebox.showerror("Lá»—i", "ChÆ°a chá»n file hoáº·c thÆ° má»¥c.")
             return
 
         mode = self.mode_var.get()
 
+        # TrÆ°á»ng há»£p Ä‘Æ¡n giáº£n: 1 file duy nháº¥t -> giá»¯ hÃ nh vi cÅ©
+        if len(self.selected_paths) == 1 and self.selected_paths[0].is_file():
+            input_path = self.selected_paths[0]
+            output_path = filedialog.asksaveasfilename(
+                title="LÆ°u file mÃ£ hÃ³a",
+                initialfile=Path(self._default_encrypt_output(input_path)).name,
+                defaultextension=".aes",
+                filetypes=[("AES encrypted file", "*.aes"), ("All files", "*.*")],
+            )
+            if not output_path:
+                return
+
+            def task() -> str:
+                header = encrypt_file(
+                    input_path=input_path,
+                    output_path=output_path,
+                    key=key,
+                    mode=mode,
+                    progress_callback=lambda p, m: self.root.after(0, self._set_progress, p, m),
+                )
+                iv_info = "khÃ´ng dÃ¹ng IV" if header.mode == "ECB" else f"IV: {header.iv.hex()}"
+                return f"ÄÃ£ mÃ£ hÃ³a file thÃ nh cÃ´ng. Cháº¿ Ä‘á»™: {header.mode}, khÃ³a: {header.key_size_bits} bit, {iv_info}."
+
+            self._run_background_task(task, "MÃ£ hÃ³a")
+            return
+
+        # TrÆ°á»ng há»£p nhiá»u file hoáº·c thÆ° má»¥c -> chá»n thÆ° má»¥c Ä‘Ã­ch
+        output_dir = filedialog.askdirectory(title="Chá»n thÆ° má»¥c lÆ°u káº¿t quáº£ mÃ£ hÃ³a")
+        if not output_dir:
+            return
+
+        paths_to_process = list(self.selected_paths)
+
         def task() -> str:
-            header = encrypt_file(
-                input_path=input_path,
-                output_path=output_path,
+            results = encrypt_paths(
+                paths=paths_to_process,
+                output_dir=output_dir,
                 key=key,
                 mode=mode,
+                recursive=True,
                 progress_callback=lambda p, m: self.root.after(0, self._set_progress, p, m),
             )
-            iv_info = "khong dung IV" if header.mode == "ECB" else f"IV: {header.iv.hex()}"
-            return f"ÄÃ£ mÃ£ hÃ³a file thÃ nh cÃ´ng. Cháº¿ Ä‘á»™: {header.mode}, khÃ³a: {header.key_size_bits} bit, {iv_info}."
+            ok = sum(1 for r in results if r.success)
+            failed = [r for r in results if not r.success]
+            message = f"ÄÃ£ mÃ£ hÃ³a {ok}/{len(results)} file thÃ nh cÃ´ng."
+            if failed:
+                message += f" CÃ³ {len(failed)} file lá»—i: " + ", ".join(r.input_path.name for r in failed[:5])
+                if len(failed) > 5:
+                    message += "..."
+            return message
 
         self._run_background_task(task, "MÃ£ hÃ³a")
 
@@ -1572,27 +2087,54 @@ class AESFileApp:
             messagebox.showerror("KhÃ³a khÃ´ng há»£p lá»‡", str(exc))
             return
 
-        input_path = Path(self.file_path_var.get())
-        if not input_path.exists():
-            messagebox.showerror("Lá»—i", "File Ä‘áº§u vÃ o khÃ´ng tá»“n táº¡i.")
+        if not self.selected_paths:
+            messagebox.showerror("Lá»—i", "ChÆ°a chá»n file hoáº·c thÆ° má»¥c.")
             return
 
-        output_path = filedialog.asksaveasfilename(
-            title="LÆ°u file giáº£i mÃ£",
-            initialfile=Path(self._default_decrypt_output(input_path)).name,
-            filetypes=[("All files", "*.*")],
-        )
-        if not output_path:
+        if len(self.selected_paths) == 1 and self.selected_paths[0].is_file():
+            input_path = self.selected_paths[0]
+            output_path = filedialog.asksaveasfilename(
+                title="LÆ°u file giáº£i mÃ£",
+                initialfile=Path(self._default_decrypt_output(input_path)).name,
+                filetypes=[("All files", "*.*")],
+            )
+            if not output_path:
+                return
+
+            def task() -> str:
+                header = decrypt_file(
+                    input_path=input_path,
+                    output_path=output_path,
+                    key=key,
+                    progress_callback=lambda p, m: self.root.after(0, self._set_progress, p, m),
+                )
+                return f"ÄÃ£ giáº£i mÃ£ thÃ nh cÃ´ng. File sá»­ dá»¥ng cháº¿ Ä‘á»™ {header.mode}, khÃ³a {header.key_size_bits} bit."
+
+            self._run_background_task(task, "Giáº£i mÃ£")
             return
+
+        output_dir = filedialog.askdirectory(title="Chá»n thÆ° má»¥c lÆ°u káº¿t quáº£ giáº£i mÃ£")
+        if not output_dir:
+            return
+
+        paths_to_process = list(self.selected_paths)
 
         def task() -> str:
-            header = decrypt_file(
-                input_path=input_path,
-                output_path=output_path,
+            results = decrypt_paths(
+                paths=paths_to_process,
+                output_dir=output_dir,
                 key=key,
+                recursive=True,
                 progress_callback=lambda p, m: self.root.after(0, self._set_progress, p, m),
             )
-            return f"ÄÃ£ giáº£i mÃ£ thÃ nh cÃ´ng. File sá»­ dá»¥ng cháº¿ Ä‘á»™ {header.mode}, khÃ³a {header.key_size_bits} bit."
+            ok = sum(1 for r in results if r.success)
+            failed = [r for r in results if not r.success]
+            message = f"ÄÃ£ giáº£i mÃ£ {ok}/{len(results)} file thÃ nh cÃ´ng."
+            if failed:
+                message += f" CÃ³ {len(failed)} file lá»—i: " + ", ".join(r.input_path.name for r in failed[:5])
+                if len(failed) > 5:
+                    message += "..."
+            return message
 
         self._run_background_task(task, "Giáº£i mÃ£")
 
@@ -1608,8 +2150,7 @@ class AESFileApp:
             try:
                 result_message = task()
             except Exception as exc:
-                details = traceback.format_exc()
-                self.root.after(0, self._finish_task_error, title, exc, details)
+                self.root.after(0, self._finish_task_error, title, exc)
                 return
             self.root.after(0, self._finish_task_success, title, result_message)
 
@@ -1621,11 +2162,48 @@ class AESFileApp:
         self.status_var.set(message)
         messagebox.showinfo(title, message)
 
-    def _finish_task_error(self, title: str, error: Exception, details: str) -> None:
+    @staticmethod
+    def _get_friendly_error_message(error: Exception) -> str:
+        """Map exception types to user-friendly Vietnamese messages."""
+        if isinstance(error, InvalidPaddingError):
+            return "KhÃ³a giáº£i mÃ£ khÃ´ng Ä‘Ãºng hoáº·c file Ä‘Ã£ bá»‹ thay Ä‘á»•i."
+        if isinstance(error, FileFormatError):
+            return "File khÃ´ng pháº£i lÃ  file Ä‘Ã£ Ä‘Æ°á»£c mÃ£ hÃ³a bá»Ÿi chÆ°Æ¡ng trÃ¬nh nÃ y, hoáº·c file bá»‹ há»ng."
+        if isinstance(error, InvalidKeyLengthError):
+            return "Äá»™ dÃ i khÃ³a khÃ´ng há»£p lá»‡. KhÃ³a pháº£i cÃ³ kÃ­ch thÆ°á»›c 128, 192 hoáº·c 256 bit."
+        if isinstance(error, InvalidModeError):
+            return "Cháº¿ Ä‘á»™ mÃ£ hÃ³a khÃ´ng há»£p lá»‡."
+        if isinstance(error, FileProcessorError):
+            msg = str(error)
+            if "Wrong key" in msg or "wrong key" in msg.lower():
+                return "KhÃ³a giáº£i mÃ£ khÃ´ng Ä‘Ãºng hoáº·c file Ä‘Ã£ bá»‹ thay Ä‘á»•i."
+            if "size" in msg.lower() and "match" in msg.lower():
+                return "Giáº£i mÃ£ tháº¥t báº¡i â€” khÃ³a khÃ´ng Ä‘Ãºng hoáº·c file Ä‘Ã£ bá»‹ há»ng."
+            if "bits" in msg.lower():
+                return f"Äá»™ dÃ i khÃ³a khÃ´ng khá»›p: {msg}"
+            return msg
+        if isinstance(error, AuthenticationError):
+            return "Sai máº­t kháº©u hoáº·c file khÃ³a Ä‘Ã£ bá»‹ thay Ä‘á»•i."
+        if isinstance(error, KeyFileFormatError):
+            return "File khÃ³a khÃ´ng há»£p lá»‡ hoáº·c bá»‹ há»ng."
+        if isinstance(error, KeyManagerError):
+            return str(error)
+        if isinstance(error, AESError):
+            return str(error)
+        if isinstance(error, FileNotFoundError):
+            return "KhÃ´ng tÃ¬m tháº¥y file. Vui lÃ²ng kiá»ƒm tra láº¡i Ä‘Æ°á»ng dáº«n."
+        if isinstance(error, PermissionError):
+            return "KhÃ´ng cÃ³ quyá»n truy cáº­p file. Vui lÃ²ng kiá»ƒm tra quyá»n truy cáº­p."
+        if isinstance(error, OSError):
+            return "Lá»—i Ä‘á»c/ghi file. Vui lÃ²ng kiá»ƒm tra á»• Ä‘Ä©a hoáº·c quyá»n truy cáº­p."
+        return "ÄÃ£ xáº£y ra lá»—i khÃ´ng xÃ¡c Ä‘á»‹nh. Vui lÃ²ng thá»­ láº¡i."
+
+    def _finish_task_error(self, title: str, error: Exception) -> None:
         self._set_busy(False)
         self.progress_var.set(0)
-        self.status_var.set(f"{title} tháº¥t báº¡i: {error}")
-        messagebox.showerror(title, f"{title} tháº¥t báº¡i:\n\n{error}\n\nChi tiáº¿t ká»¹ thuáº­t:\n{details}")
+        friendly_msg = self._get_friendly_error_message(error)
+        self.status_var.set(f"{title} tháº¥t báº¡i: {friendly_msg}")
+        messagebox.showerror(title, f"{title} tháº¥t báº¡i:\n\n{friendly_msg}")
 
 
 def launch_app() -> None:
@@ -1646,11 +2224,267 @@ if __name__ == "__main__":
 """Tkinter UI package for AES File Encryptor."""
 
 
+=== D:\TÀI LIỆU ĐH\Năm 3 - kì 2\Mật mã học CS\CuoiKi\aes_file_encryptor_restructured_cfb_ofb\aes_file_encryptor\HUONG_DAN_CHAY_NHIEM_VU_4.md ===
+# HÆ¯á»šNG DáºªN CHáº Y NHIá»†M Vá»¤ 4 - KIá»‚M THá»¬ & ÄÃNH GIÃ
+
+File nÃ y hÆ°á»›ng dáº«n cháº¡y pháº§n Nhiá»‡m vá»¥ 4 Ä‘Ã£ Ä‘Æ°á»£c viáº¿t tiáº¿p trá»±c tiáº¿p vÃ o project gá»‘c `Ma-hoa-file-AES-main`.
+
+## 1. Má»Ÿ Ä‘Ãºng thÆ° má»¥c project
+
+Trong PowerShell, vÃ o Ä‘Ãºng thÆ° má»¥c chá»©a `main.py`:
+
+```powershell
+cd D:\Ma-hoa-file-AES-main\Ma-hoa-file-AES-main
+```
+
+Kiá»ƒm tra thÆ° má»¥c:
+
+```powershell
+dir
+```
+
+Báº¡n cáº§n tháº¥y cÃ¡c file/thÆ° má»¥c nhÆ°:
+
+```text
+main.py
+core
+ui
+tests
+scripts
+nhiem_vu_4.py
+requirements.txt
+```
+
+## 2. CÃ i thÆ° viá»‡n
+
+```powershell
+python -m pip install -r requirements.txt
+```
+
+Project dÃ¹ng thÆ° viá»‡n chÃ­nh lÃ  `pycryptodome`.
+
+## 3. Cháº¡y toÃ n bá»™ Nhiá»‡m vá»¥ 4
+
+Lá»‡nh Ä‘áº§y Ä‘á»§:
+
+```powershell
+python nhiem_vu_4.py all
+```
+
+Lá»‡nh nÃ y sáº½ tá»± Ä‘á»™ng cháº¡y 3 pháº§n:
+
+1. Test cases kiá»ƒm tra Ä‘Ãºng Ä‘áº¯n.
+2. So sÃ¡nh output vá»›i OpenSSL.
+3. Äo thá»i gian mÃ£ hÃ³a/giáº£i mÃ£ file 1KB, 1MB vÃ  100MB.
+
+## 4. Cháº¡y nhanh khi khÃ´ng muá»‘n Ä‘á»£i file 100MB
+
+```powershell
+python nhiem_vu_4.py all --quick
+```
+
+Lá»‡nh nÃ y chá»‰ Ä‘o 1KB vÃ  1MB, dÃ¹ng Ä‘á»ƒ kiá»ƒm tra nhanh. Khi Ä‘Æ°a vÃ o bÃ¡o cÃ¡o nÃªn cháº¡y lá»‡nh Ä‘áº§y Ä‘á»§ `python nhiem_vu_4.py all`.
+
+## 5. Cháº¡y tá»«ng pháº§n riÃªng
+
+### 5.1. Cháº¡y test cases
+
+```powershell
+python nhiem_vu_4.py test
+```
+
+Hoáº·c cháº¡y trá»±c tiáº¿p báº±ng unittest:
+
+```powershell
+python -m unittest discover -s tests -v
+```
+
+Káº¿t quáº£ mong Ä‘á»£i:
+
+```text
+OK
+```
+
+### 5.2. So sÃ¡nh vá»›i OpenSSL
+
+```powershell
+python nhiem_vu_4.py openssl
+```
+
+Hoáº·c:
+
+```powershell
+python scripts\openssl_compare.py
+```
+
+LÆ°u Ã½: mÃ¡y cáº§n cÃ i OpenSSL vÃ  thÃªm vÃ o PATH. Náº¿u chÆ°a cÃ³ OpenSSL, pháº§n nÃ y sáº½ khÃ´ng cháº¡y Ä‘Æ°á»£c.
+
+### 5.3. Benchmark thá»i gian
+
+```powershell
+python nhiem_vu_4.py benchmark
+```
+
+Hoáº·c:
+
+```powershell
+python scripts\benchmark.py
+```
+
+Benchmark máº·c Ä‘á»‹nh dÃ¹ng AES-CBC, khÃ³a 128-bit, Ä‘o file 1KB, 1MB vÃ  100MB.
+
+## 6. Xem káº¿t quáº£ sinh ra
+
+Sau khi cháº¡y xong, káº¿t quáº£ náº±m trong thÆ° má»¥c:
+
+```text
+task4_results
+```
+
+CÃ¡c file quan trá»ng:
+
+| File | Ã nghÄ©a |
+|---|---|
+| `task4_results\task4_summary.txt` | TÃ³m táº¯t káº¿t quáº£ cháº¡y Nhiá»‡m vá»¥ 4 |
+| `task4_results\benchmark_results.csv` | Báº£ng thá»i gian mÃ£ hÃ³a/giáº£i mÃ£ |
+| `task4_results\openssl_compare_results.csv` | Káº¿t quáº£ so sÃ¡nh vá»›i OpenSSL |
+
+## 7. ÄÆ°a káº¿t quáº£ vÃ o bÃ¡o cÃ¡o
+
+Má»Ÿ file:
+
+```text
+BAO_CAO_NHIEM_VU_4_CHI_TIET.docx
+```
+
+Sau Ä‘Ã³ kiá»ƒm tra báº£ng benchmark. Náº¿u báº¡n cháº¡y láº¡i trÃªn mÃ¡y cá»§a mÃ¬nh, hÃ£y láº¥y sá»‘ liá»‡u má»›i trong:
+
+```text
+task4_results\benchmark_results.csv
+```
+
+vÃ  cáº­p nháº­t vÃ o báº£ng bÃ¡o cÃ¡o náº¿u cáº§n.
+
+## 8. Ghi chÃº quan trá»ng vá» so sÃ¡nh OpenSSL
+
+File `.aes` cá»§a project khÃ´ng giá»‘ng hoÃ n toÃ n file output OpenSSL vÃ¬ project cÃ³ thÃªm header 32 byte á»Ÿ Ä‘áº§u file. Header nÃ y lÆ°u thÃ´ng tin:
+
+- Magic `AESF`
+- Version
+- Mode AES
+- Äá»™ dÃ i khÃ³a
+- KÃ­ch thÆ°á»›c file gá»‘c
+- IV
+
+VÃ¬ váº­y, khi so sÃ¡nh vá»›i OpenSSL, chÆ°Æ¡ng trÃ¬nh Ä‘Ã£ bá» 32 byte header Ä‘áº§u tiÃªn rá»“i má»›i so sÃ¡nh pháº§n ciphertext. ÄÃ¢y lÃ  cÃ¡ch so sÃ¡nh Ä‘Ãºng.
+
+
 === D:\TÀI LIỆU ĐH\Năm 3 - kì 2\Mật mã học CS\CuoiKi\aes_file_encryptor_restructured_cfb_ofb\aes_file_encryptor\main.py ===
 from ui.app import launch_app
 
 if __name__ == "__main__":
     launch_app()
+
+
+=== D:\TÀI LIỆU ĐH\Năm 3 - kì 2\Mật mã học CS\CuoiKi\aes_file_encryptor_restructured_cfb_ofb\aes_file_encryptor\nhiem_vu_4.py ===
+from __future__ import annotations
+
+"""One-command runner for Task 4: tests, OpenSSL comparison, and benchmark."""
+
+import argparse
+from datetime import datetime
+from pathlib import Path
+import subprocess
+import sys
+
+ROOT_DIR = Path(__file__).resolve().parent
+RESULT_DIR = ROOT_DIR / "task4_results"
+
+
+def run_command(command: list[str], title: str) -> int:
+    print(f"\n===== {title} =====")
+    print("Command:", " ".join(command))
+    result = subprocess.run(command, cwd=ROOT_DIR)
+    status = "DAT" if result.returncode == 0 else "KHONG_DAT"
+    print(f"Ket qua {title}: {status}")
+    return result.returncode
+
+
+def write_summary(results: list[tuple[str, int]]) -> Path:
+    RESULT_DIR.mkdir(exist_ok=True)
+    summary_path = RESULT_DIR / "task4_summary.txt"
+    now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    lines = [
+        "BAO CAO TOM TAT NHIEM VU 4",
+        f"Thoi gian chay: {now}",
+        "",
+    ]
+    for name, code in results:
+        lines.append(f"{name}: {'DAT' if code == 0 else 'KHONG_DAT'}")
+    overall = all(code == 0 for _, code in results)
+    lines.append("")
+    lines.append(f"Ket luan chung: {'DAT' if overall else 'KHONG_DAT'}")
+    summary_path.write_text("\n".join(lines), encoding="utf-8")
+    return summary_path
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Run Task 4 validation for AES project.")
+    parser.add_argument(
+        "command",
+        nargs="?",
+        default="all",
+        choices=("test", "openssl", "benchmark", "all"),
+        help="What to run. Default: all.",
+    )
+    parser.add_argument("--quick", action="store_true", help="Skip 100MB benchmark for quick checking.")
+    parser.add_argument(
+        "--modes",
+        nargs="+",
+        default=["CBC"],
+        help="Modes for benchmark. Default: CBC. Example: --modes CBC CFB OFB ECB",
+    )
+    return parser.parse_args()
+
+
+def main() -> int:
+    args = parse_args()
+    RESULT_DIR.mkdir(exist_ok=True)
+    results: list[tuple[str, int]] = []
+
+    if args.command in ("test", "all"):
+        code = run_command([sys.executable, "-m", "unittest", "discover", "-s", "tests", "-v"], "TEST CASES")
+        results.append(("Test cases", code))
+
+    if args.command in ("openssl", "all"):
+        code = run_command(
+            [sys.executable, "scripts/openssl_compare.py", "--csv", str(RESULT_DIR / "openssl_compare_results.csv")],
+            "SO SANH OPENSSL",
+        )
+        results.append(("OpenSSL comparison", code))
+
+    if args.command in ("benchmark", "all"):
+        benchmark_cmd = [
+            sys.executable,
+            "scripts/benchmark.py",
+            "--csv",
+            str(RESULT_DIR / "benchmark_results.csv"),
+            "--modes",
+            *args.modes,
+        ]
+        if args.quick:
+            benchmark_cmd.append("--quick")
+        code = run_command(benchmark_cmd, "BENCHMARK")
+        results.append(("Benchmark", code))
+
+    summary_path = write_summary(results)
+    print(f"\nDa luu tom tat vao: {summary_path}")
+    print(f"Thu muc ket qua: {RESULT_DIR}")
+    return 0 if all(code == 0 for _, code in results) else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
 
 
 === D:\TÀI LIỆU ĐH\Năm 3 - kì 2\Mật mã học CS\CuoiKi\aes_file_encryptor_restructured_cfb_ofb\aes_file_encryptor\project_tree.txt ===
@@ -1800,6 +2634,57 @@ Header version 2 co kich thuoc 32 byte:
 - CBC/CFB/OFB can IV ngau nhien va project da tu sinh IV khi ma hoa.
 - File `.akey` co HMAC de phat hien sai mat khau hoac file khoa bi sua.
 - File `.aes` hien chua co HMAC/toan ven toan file. Neu can nang cap bao mat thuc te, nen them Encrypt-then-MAC hoac chuyen sang AES-GCM.
+
+---
+
+## Nhiá»‡m vá»¥ 4: Kiá»ƒm thá»­ & ÄÃ¡nh giÃ¡
+
+Pháº§n Nhiá»‡m vá»¥ 4 Ä‘Ã£ Ä‘Æ°á»£c viáº¿t tiáº¿p trá»±c tiáº¿p vÃ o project Ä‘á»ƒ kiá»ƒm tra tÃ­nh Ä‘Ãºng Ä‘áº¯n, so sÃ¡nh vá»›i OpenSSL vÃ  Ä‘o thá»i gian xá»­ lÃ½.
+
+### File chÃ­nh cá»§a Nhiá»‡m vá»¥ 4
+
+```text
+nhiem_vu_4.py
+```
+
+Cháº¡y toÃ n bá»™:
+
+```bash
+python nhiem_vu_4.py all
+```
+
+Cháº¡y nhanh, bá» qua benchmark 100MB:
+
+```bash
+python nhiem_vu_4.py all --quick
+```
+
+### Ná»™i dung Ä‘Ã£ bá»• sung
+
+- Test cases kiá»ƒm tra mÃ£ hÃ³a rá»“i giáº£i mÃ£ pháº£i khÃ´i phá»¥c Ä‘Ãºng file gá»‘c.
+- Test file vÄƒn báº£n vÃ  file nhá»‹ phÃ¢n.
+- Test giáº£i mÃ£ sai key pháº£i bÃ¡o lá»—i.
+- So sÃ¡nh output vá»›i OpenSSL trÃªn cÃ¹ng plaintext, key, IV vÃ  mode.
+- So sÃ¡nh payload file `.aes` vá»›i OpenSSL sau khi bá» header riÃªng cá»§a project.
+- Benchmark thá»i gian mÃ£ hÃ³a/giáº£i mÃ£ file 1KB, 1MB vÃ  100MB.
+- Xuáº¥t káº¿t quáº£ ra CSV trong thÆ° má»¥c `task4_results`.
+
+### CÃ¡c file káº¿t quáº£
+
+```text
+task4_results/task4_summary.txt
+task4_results/benchmark_results.csv
+task4_results/openssl_compare_results.csv
+```
+
+### BÃ¡o cÃ¡o vÃ  hÆ°á»›ng dáº«n
+
+```text
+HUONG_DAN_CHAY_NHIEM_VU_4.md
+BAO_CAO_NHIEM_VU_4_CHI_TIET.md
+BAO_CAO_NHIEM_VU_4_CHI_TIET.docx
+DANH_SACH_FILE_THEM_VA_SUA.md
+```
 
 
 === D:\TÀI LIỆU ĐH\Năm 3 - kì 2\Mật mã học CS\CuoiKi\aes_file_encryptor_restructured_cfb_ofb\aes_file_encryptor\requirements.txt ===
