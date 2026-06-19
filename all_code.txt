@@ -1,0 +1,1806 @@
+﻿
+
+=== D:\TÀI LIỆU ĐH\Năm 3 - kì 2\Mật mã học CS\CuoiKi\aes_file_encryptor_restructured_cfb_ofb\aes_file_encryptor\core\aes_engine.py ===
+from __future__ import annotations
+
+"""Core AES byte encryption helpers using pycryptodome.
+
+Supported features:
+- AES-128 / AES-192 / AES-256
+- ECB, CBC, CFB, OFB modes
+- PKCS7 padding for block modes (ECB, CBC)
+- No padding for stream-like modes (CFB, OFB)
+"""
+
+from dataclasses import dataclass
+import hashlib
+import os
+from typing import Literal, Optional
+
+from Crypto.Cipher import AES as CryptoAES
+
+BLOCK_SIZE = 16
+AESMode = Literal["ECB", "CBC", "CFB", "OFB"]
+VALID_AES_MODES = ("ECB", "CBC", "CFB", "OFB")
+VALID_KEY_SIZES_BITS = {128, 192, 256}
+VALID_KEY_SIZES_BYTES = {16, 24, 32}
+BLOCK_MODES = {"ECB", "CBC"}
+STREAM_MODES = {"CFB", "OFB"}
+MODES_REQUIRING_IV = {"CBC", "CFB", "OFB"}
+
+
+class AESError(Exception):
+    """Base exception for AES engine errors."""
+
+
+class InvalidModeError(AESError):
+    """Raised when an unsupported mode is requested."""
+
+
+class InvalidKeyLengthError(AESError):
+    """Raised when the AES key length is invalid."""
+
+
+class InvalidIVError(AESError):
+    """Raised when the IV is missing or malformed."""
+
+
+class InvalidPaddingError(AESError):
+    """Raised when PKCS7 padding is invalid."""
+
+
+@dataclass(slots=True)
+class EncryptionResult:
+    ciphertext: bytes
+    iv: Optional[bytes]
+    mode: str
+    key_size_bits: int
+
+
+MODE_MAP = {
+    "ECB": CryptoAES.MODE_ECB,
+    "CBC": CryptoAES.MODE_CBC,
+    "CFB": CryptoAES.MODE_CFB,
+    "OFB": CryptoAES.MODE_OFB,
+}
+
+
+def validate_mode(mode: str) -> AESMode:
+    if not isinstance(mode, str):
+        raise InvalidModeError("AES mode must be a string.")
+    normalized = mode.upper().strip()
+    if normalized not in MODE_MAP:
+        raise InvalidModeError("Supported AES modes are ECB, CBC, CFB, and OFB.")
+    return normalized  # type: ignore[return-value]
+
+
+def validate_key(key: bytes) -> None:
+    if len(key) not in VALID_KEY_SIZES_BYTES:
+        raise InvalidKeyLengthError("AES key must be exactly 16, 24, or 32 bytes.")
+
+
+def validate_key_size_bits(key_size_bits: int) -> None:
+    if key_size_bits not in VALID_KEY_SIZES_BITS:
+        raise InvalidKeyLengthError("Key size must be 128, 192, or 256 bits.")
+
+
+def validate_iv(iv: Optional[bytes], mode: str) -> None:
+    normalized = validate_mode(mode)
+    if normalized in MODES_REQUIRING_IV:
+        if iv is None:
+            raise InvalidIVError(f"{normalized} mode requires a 16-byte IV.")
+        if len(iv) != BLOCK_SIZE:
+            raise InvalidIVError("IV must be exactly 16 bytes.")
+    else:
+        if iv is not None:
+            raise InvalidIVError("ECB mode does not use an IV.")
+
+
+def pad_pkcs7(data: bytes, block_size: int = BLOCK_SIZE) -> bytes:
+    padding_len = block_size - (len(data) % block_size)
+    return data + bytes([padding_len]) * padding_len
+
+
+def unpad_pkcs7(data: bytes, block_size: int = BLOCK_SIZE) -> bytes:
+    if not data:
+        raise InvalidPaddingError("Input data is empty.")
+    if len(data) % block_size != 0:
+        raise InvalidPaddingError("Padded data length must be a multiple of block size.")
+
+    padding_len = data[-1]
+    if padding_len < 1 or padding_len > block_size:
+        raise InvalidPaddingError("Invalid PKCS7 padding length.")
+
+    padding = data[-padding_len:]
+    if any(byte != padding_len for byte in padding):
+        raise InvalidPaddingError("Invalid PKCS7 padding bytes.")
+
+    return data[:-padding_len]
+
+
+def generate_iv() -> bytes:
+    return os.urandom(BLOCK_SIZE)
+
+
+def generate_random_key(key_size_bits: int) -> bytes:
+    validate_key_size_bits(key_size_bits)
+    return os.urandom(key_size_bits // 8)
+
+
+def create_cipher(key: bytes, mode: str, iv: Optional[bytes] = None):
+    """Create a pycryptodome AES cipher object for a supported mode."""
+    validate_key(key)
+    normalized = validate_mode(mode)
+
+    if normalized == "ECB":
+        validate_iv(iv, normalized)
+        return CryptoAES.new(key, CryptoAES.MODE_ECB)
+
+    validate_iv(iv, normalized)
+    if normalized == "CBC":
+        return CryptoAES.new(key, CryptoAES.MODE_CBC, iv=iv)
+    if normalized == "CFB":
+        return CryptoAES.new(key, CryptoAES.MODE_CFB, iv=iv, segment_size=128)
+    if normalized == "OFB":
+        return CryptoAES.new(key, CryptoAES.MODE_OFB, iv=iv)
+
+    raise InvalidModeError("Unsupported AES mode.")
+
+
+def encrypt_bytes(data: bytes, key: bytes, mode: str = "CBC", iv: Optional[bytes] = None) -> EncryptionResult:
+    if not isinstance(data, (bytes, bytearray)):
+        raise TypeError("Data must be bytes-like.")
+    if not isinstance(key, (bytes, bytearray)):
+        raise TypeError("Key must be bytes-like.")
+
+    raw_key = bytes(key)
+    normalized_mode = validate_mode(mode)
+    used_iv = None if normalized_mode == "ECB" else (iv or generate_iv())
+    cipher = create_cipher(raw_key, normalized_mode, used_iv)
+
+    plaintext = bytes(data)
+    if normalized_mode in BLOCK_MODES:
+        plaintext = pad_pkcs7(plaintext)
+
+    ciphertext = cipher.encrypt(plaintext)
+    return EncryptionResult(
+        ciphertext=ciphertext,
+        iv=used_iv,
+        mode=normalized_mode,
+        key_size_bits=len(raw_key) * 8,
+    )
+
+
+def decrypt_bytes(ciphertext: bytes, key: bytes, mode: str = "CBC", iv: Optional[bytes] = None) -> bytes:
+    if not isinstance(ciphertext, (bytes, bytearray)):
+        raise TypeError("Ciphertext must be bytes-like.")
+    if not isinstance(key, (bytes, bytearray)):
+        raise TypeError("Key must be bytes-like.")
+
+    raw_key = bytes(key)
+    normalized_mode = validate_mode(mode)
+    raw_ciphertext = bytes(ciphertext)
+
+    if normalized_mode in BLOCK_MODES and len(raw_ciphertext) % BLOCK_SIZE != 0:
+        raise ValueError("Ciphertext length must be a multiple of 16 bytes for ECB/CBC.")
+
+    cipher = create_cipher(raw_key, normalized_mode, iv)
+    plaintext = cipher.decrypt(raw_ciphertext)
+
+    if normalized_mode in BLOCK_MODES:
+        return unpad_pkcs7(plaintext)
+    return plaintext
+
+
+def parse_user_key(user_input: str, key_size_bits: int) -> bytes:
+    """Parse user key input.
+
+    Supported inputs:
+    - exact hex string of required length
+    - text prefixed with `text:` (UTF-8 encoded, exact length required)
+    - any other text: SHA-256 derived and truncated to requested size
+    """
+    validate_key_size_bits(key_size_bits)
+    key_size_bytes = key_size_bits // 8
+    text = user_input.strip()
+    if not text:
+        raise InvalidKeyLengthError("Key input cannot be empty.")
+
+    if text.lower().startswith("hex:"):
+        raw = bytes.fromhex(text[4:].strip())
+        if len(raw) != key_size_bytes:
+            raise InvalidKeyLengthError(f"Hex key must decode to {key_size_bytes} bytes.")
+        return raw
+
+    try:
+        if len(text) == key_size_bytes * 2:
+            raw = bytes.fromhex(text)
+            if len(raw) == key_size_bytes:
+                return raw
+    except ValueError:
+        pass
+
+    if text.lower().startswith("text:"):
+        raw = text[5:].encode("utf-8")
+        if len(raw) != key_size_bytes:
+            raise InvalidKeyLengthError(
+                f"Text key after 'text:' must be exactly {key_size_bytes} bytes in UTF-8."
+            )
+        return raw
+
+    digest = hashlib.sha256(text.encode("utf-8")).digest()
+    return digest[:key_size_bytes]
+
+
+def key_to_hex(key: bytes) -> str:
+    validate_key(key)
+    return key.hex()
+
+
+__all__ = [
+    "AESError",
+    "AESMode",
+    "InvalidIVError",
+    "InvalidKeyLengthError",
+    "InvalidModeError",
+    "InvalidPaddingError",
+    "EncryptionResult",
+    "BLOCK_SIZE",
+    "VALID_AES_MODES",
+    "VALID_KEY_SIZES_BITS",
+    "VALID_KEY_SIZES_BYTES",
+    "BLOCK_MODES",
+    "STREAM_MODES",
+    "MODES_REQUIRING_IV",
+    "generate_iv",
+    "generate_random_key",
+    "pad_pkcs7",
+    "unpad_pkcs7",
+    "validate_key",
+    "validate_iv",
+    "validate_mode",
+    "validate_key_size_bits",
+    "create_cipher",
+    "encrypt_bytes",
+    "decrypt_bytes",
+    "parse_user_key",
+    "key_to_hex",
+]
+
+
+=== D:\TÀI LIỆU ĐH\Năm 3 - kì 2\Mật mã học CS\CuoiKi\aes_file_encryptor_restructured_cfb_ofb\aes_file_encryptor\core\file_format.py ===
+from __future__ import annotations
+
+"""Encrypted file header format for AES File Encryptor.
+
+Version 2 header layout, big-endian:
+- magic:         4 bytes  -> b'AESF'
+- version:       1 byte   -> 2
+- mode:          1 byte   -> 1=ECB, 2=CBC, 3=CFB, 4=OFB
+- key_bits:      2 bytes  -> 128/192/256
+- original_size: 8 bytes  -> plaintext size before encryption
+- iv:            16 bytes -> all zero for ECB
+- payload:       ciphertext bytes
+"""
+
+from dataclasses import dataclass
+from pathlib import Path
+import struct
+from typing import BinaryIO
+
+from .aes_engine import BLOCK_SIZE, MODES_REQUIRING_IV, VALID_AES_MODES, validate_mode
+
+FILE_MAGIC = b"AESF"
+FILE_VERSION = 2
+HEADER_STRUCT = struct.Struct(">4sBBHQ16s")
+MODE_TO_CODE = {"ECB": 1, "CBC": 2, "CFB": 3, "OFB": 4}
+CODE_TO_MODE = {value: key for key, value in MODE_TO_CODE.items()}
+ZERO_IV = b"\x00" * BLOCK_SIZE
+
+
+class FileFormatError(Exception):
+    """Raised when the encrypted file header is malformed."""
+
+
+@dataclass(slots=True)
+class FileHeader:
+    mode: str
+    key_size_bits: int
+    original_size: int
+    iv: bytes
+
+
+def build_header(mode: str, key_size_bits: int, original_size: int, iv: bytes | None) -> bytes:
+    normalized_mode = validate_mode(mode)
+    if key_size_bits not in {128, 192, 256}:
+        raise FileFormatError("Key size in header must be 128, 192, or 256 bits.")
+    if original_size < 0:
+        raise FileFormatError("Original file size cannot be negative.")
+
+    if normalized_mode == "ECB":
+        header_iv = ZERO_IV
+    else:
+        if iv is None or len(iv) != BLOCK_SIZE:
+            raise FileFormatError(f"{normalized_mode} mode header requires a 16-byte IV.")
+        header_iv = iv
+
+    return HEADER_STRUCT.pack(
+        FILE_MAGIC,
+        FILE_VERSION,
+        MODE_TO_CODE[normalized_mode],
+        key_size_bits,
+        original_size,
+        header_iv,
+    )
+
+
+def parse_header(raw_header: bytes) -> FileHeader:
+    if len(raw_header) != HEADER_STRUCT.size:
+        raise FileFormatError("Encrypted file header size is invalid.")
+
+    magic, version, mode_code, key_size_bits, original_size, iv = HEADER_STRUCT.unpack(raw_header)
+    if magic != FILE_MAGIC:
+        raise FileFormatError("Not a valid encrypted AES project file.")
+    if version != FILE_VERSION:
+        raise FileFormatError("Unsupported encrypted file version.")
+    if mode_code not in CODE_TO_MODE:
+        raise FileFormatError("Unknown AES mode in file header.")
+    if key_size_bits not in {128, 192, 256}:
+        raise FileFormatError("Invalid key size in file header.")
+
+    mode = CODE_TO_MODE[mode_code]
+    if mode not in VALID_AES_MODES:
+        raise FileFormatError("Unsupported AES mode in file header.")
+    if mode == "ECB":
+        iv = ZERO_IV
+    elif len(iv) != BLOCK_SIZE:
+        raise FileFormatError(f"{mode} mode requires a 16-byte IV in file header.")
+
+    return FileHeader(mode=mode, key_size_bits=key_size_bits, original_size=original_size, iv=iv)
+
+
+def read_header_from_stream(stream: BinaryIO) -> FileHeader:
+    raw_header = stream.read(HEADER_STRUCT.size)
+    return parse_header(raw_header)
+
+
+def read_header_from_path(path: str | Path) -> FileHeader:
+    with Path(path).open("rb") as stream:
+        return read_header_from_stream(stream)
+
+
+__all__ = [
+    "FILE_MAGIC",
+    "FILE_VERSION",
+    "HEADER_STRUCT",
+    "MODE_TO_CODE",
+    "CODE_TO_MODE",
+    "ZERO_IV",
+    "FileHeader",
+    "FileFormatError",
+    "build_header",
+    "parse_header",
+    "read_header_from_stream",
+    "read_header_from_path",
+]
+
+
+=== D:\TÀI LIỆU ĐH\Năm 3 - kì 2\Mật mã học CS\CuoiKi\aes_file_encryptor_restructured_cfb_ofb\aes_file_encryptor\core\file_processor.py ===
+from __future__ import annotations
+
+"""Chunk-based file encryption/decryption for large files."""
+
+import os
+from pathlib import Path
+import tempfile
+from typing import Callable, Optional
+
+from .aes_engine import (
+    BLOCK_MODES,
+    BLOCK_SIZE,
+    InvalidPaddingError,
+    create_cipher,
+    generate_iv,
+    pad_pkcs7,
+    unpad_pkcs7,
+    validate_key,
+    validate_mode,
+)
+from .file_format import (
+    HEADER_STRUCT,
+    FileFormatError,
+    FileHeader,
+    build_header,
+    parse_header,
+    read_header_from_path,
+    read_header_from_stream,
+)
+
+DEFAULT_CHUNK_SIZE = 1024 * 1024
+ProgressCallback = Optional[Callable[[float, str], None]]
+
+
+class FileProcessorError(Exception):
+    """Base exception for file processing operations."""
+
+
+def _notify(callback: ProgressCallback, percent: float, message: str) -> None:
+    if callback is not None:
+        callback(max(0.0, min(100.0, percent)), message)
+
+
+def suggest_encrypted_output_path(input_path: str | Path) -> str:
+    path = Path(input_path)
+    return str(path.with_suffix(path.suffix + ".aes"))
+
+
+def suggest_decrypted_output_path(input_path: str | Path) -> str:
+    path = Path(input_path)
+    if path.suffix.lower() == ".aes":
+        return str(path.with_suffix(""))
+    return str(path.with_name(path.name + ".dec"))
+
+
+def inspect_encrypted_file(input_path: str | Path) -> FileHeader:
+    return read_header_from_path(input_path)
+
+
+def _ensure_distinct_paths(input_path: Path, output_path: Path) -> None:
+    try:
+        if input_path.resolve() == output_path.resolve():
+            raise FileProcessorError("Input and output paths must be different.")
+    except FileNotFoundError:
+        pass
+
+
+def _validate_chunk_size(chunk_size: int, mode: str) -> None:
+    if chunk_size <= 0:
+        raise FileProcessorError("Chunk size must be positive.")
+    if mode in BLOCK_MODES and chunk_size < BLOCK_SIZE * 2:
+        raise FileProcessorError("Chunk size must be at least 32 bytes for ECB/CBC.")
+
+
+def _make_temp_path(output_path: Path, prefix: str) -> Path:
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_fd, tmp_name = tempfile.mkstemp(prefix=prefix, dir=str(output_path.parent))
+    os.close(tmp_fd)
+    return Path(tmp_name)
+
+
+def encrypt_file(
+    input_path: str | Path,
+    output_path: str | Path,
+    key: bytes,
+    mode: str = "CBC",
+    iv: bytes | None = None,
+    chunk_size: int = DEFAULT_CHUNK_SIZE,
+    progress_callback: ProgressCallback = None,
+) -> FileHeader:
+    """Encrypt a file while streaming the content in chunks."""
+    validate_key(key)
+    normalized_mode = validate_mode(mode)
+    _validate_chunk_size(chunk_size, normalized_mode)
+
+    input_path = Path(input_path)
+    output_path = Path(output_path)
+    if not input_path.is_file():
+        raise FileProcessorError("Input file does not exist.")
+    _ensure_distinct_paths(input_path, output_path)
+
+    original_size = input_path.stat().st_size
+    used_iv = None if normalized_mode == "ECB" else (iv or generate_iv())
+    header_bytes = build_header(normalized_mode, len(key) * 8, original_size, used_iv)
+    header = FileHeader(
+        mode=normalized_mode,
+        key_size_bits=len(key) * 8,
+        original_size=original_size,
+        iv=used_iv or (b"\x00" * BLOCK_SIZE),
+    )
+    cipher = create_cipher(key, normalized_mode, used_iv)
+
+    _notify(progress_callback, 0, "Starting encryption...")
+    temp_output = _make_temp_path(output_path, "aes_enc_")
+
+    try:
+        with input_path.open("rb") as src, temp_output.open("wb") as dst:
+            dst.write(header_bytes)
+            processed = 0
+
+            if normalized_mode in BLOCK_MODES:
+                buffer = b""
+                while True:
+                    chunk = src.read(chunk_size)
+                    if not chunk:
+                        break
+                    processed += len(chunk)
+                    buffer += chunk
+
+                    if len(buffer) > BLOCK_SIZE:
+                        process_len = ((len(buffer) - BLOCK_SIZE) // BLOCK_SIZE) * BLOCK_SIZE
+                        if process_len > 0:
+                            dst.write(cipher.encrypt(buffer[:process_len]))
+                            buffer = buffer[process_len:]
+
+                    percent = 100.0 if original_size == 0 else (processed / original_size) * 100
+                    _notify(progress_callback, percent * 0.95, "Encrypting data...")
+
+                dst.write(cipher.encrypt(pad_pkcs7(buffer, BLOCK_SIZE)))
+            else:
+                while True:
+                    chunk = src.read(chunk_size)
+                    if not chunk:
+                        break
+                    processed += len(chunk)
+                    dst.write(cipher.encrypt(chunk))
+                    percent = 100.0 if original_size == 0 else (processed / original_size) * 100
+                    _notify(progress_callback, percent * 0.95, "Encrypting data...")
+
+        temp_output.replace(output_path)
+    except Exception:
+        if temp_output.exists():
+            temp_output.unlink()
+        raise
+
+    _notify(progress_callback, 100, "Encryption completed.")
+    return header
+
+
+def decrypt_file(
+    input_path: str | Path,
+    output_path: str | Path,
+    key: bytes,
+    chunk_size: int = DEFAULT_CHUNK_SIZE,
+    progress_callback: ProgressCallback = None,
+) -> FileHeader:
+    """Decrypt a previously encrypted file produced by encrypt_file()."""
+    validate_key(key)
+
+    input_path = Path(input_path)
+    output_path = Path(output_path)
+    if not input_path.is_file():
+        raise FileProcessorError("Input encrypted file does not exist.")
+    _ensure_distinct_paths(input_path, output_path)
+
+    total_size = input_path.stat().st_size
+    if total_size < HEADER_STRUCT.size:
+        raise FileFormatError("Encrypted file is too small to contain a valid header.")
+
+    _notify(progress_callback, 0, "Starting decryption...")
+
+    with input_path.open("rb") as src:
+        header = read_header_from_stream(src)
+        if len(key) * 8 != header.key_size_bits:
+            raise FileProcessorError(
+                f"Current key is {len(key) * 8} bits but this file requires {header.key_size_bits} bits."
+            )
+        _validate_chunk_size(chunk_size, header.mode)
+
+        cipher = create_cipher(key, header.mode, None if header.mode == "ECB" else header.iv)
+        ciphertext_size = total_size - HEADER_STRUCT.size
+        if header.mode in BLOCK_MODES and (ciphertext_size < BLOCK_SIZE or ciphertext_size % BLOCK_SIZE != 0):
+            raise FileFormatError("Ciphertext payload length is invalid for ECB/CBC.")
+
+        temp_output = _make_temp_path(output_path, "aes_dec_")
+        processed = 0
+
+        try:
+            with temp_output.open("wb") as dst:
+                if header.mode in BLOCK_MODES:
+                    buffer = b""
+                    while True:
+                        chunk = src.read(chunk_size)
+                        if not chunk:
+                            break
+                        processed += len(chunk)
+                        buffer += chunk
+
+                        if len(buffer) > BLOCK_SIZE:
+                            process_len = ((len(buffer) - BLOCK_SIZE) // BLOCK_SIZE) * BLOCK_SIZE
+                            if process_len > 0:
+                                dst.write(cipher.decrypt(buffer[:process_len]))
+                                buffer = buffer[process_len:]
+
+                        percent = 100.0 if ciphertext_size == 0 else (processed / ciphertext_size) * 100
+                        _notify(progress_callback, percent * 0.95, "Decrypting data...")
+
+                    if not buffer or len(buffer) % BLOCK_SIZE != 0:
+                        raise FileFormatError("Ciphertext payload length is invalid.")
+
+                    try:
+                        final_plain = unpad_pkcs7(cipher.decrypt(buffer), BLOCK_SIZE)
+                    except InvalidPaddingError as exc:
+                        raise FileProcessorError("Decryption failed. Wrong key or modified file.") from exc
+                    dst.write(final_plain)
+                else:
+                    while True:
+                        chunk = src.read(chunk_size)
+                        if not chunk:
+                            break
+                        processed += len(chunk)
+                        dst.write(cipher.decrypt(chunk))
+                        percent = 100.0 if ciphertext_size == 0 else (processed / ciphertext_size) * 100
+                        _notify(progress_callback, percent * 0.95, "Decrypting data...")
+
+            if temp_output.stat().st_size != header.original_size:
+                raise FileProcessorError("Decrypted output size does not match the original file size in the header.")
+
+            temp_output.replace(output_path)
+        except Exception:
+            if temp_output.exists():
+                temp_output.unlink()
+            raise
+
+    _notify(progress_callback, 100, "Decryption completed.")
+    return header
+
+
+__all__ = [
+    "DEFAULT_CHUNK_SIZE",
+    "ProgressCallback",
+    "FileProcessorError",
+    "FileFormatError",
+    "FileHeader",
+    "HEADER_STRUCT",
+    "build_header",
+    "parse_header",
+    "read_header_from_stream",
+    "read_header_from_path",
+    "suggest_encrypted_output_path",
+    "suggest_decrypted_output_path",
+    "inspect_encrypted_file",
+    "encrypt_file",
+    "decrypt_file",
+]
+
+
+=== D:\TÀI LIỆU ĐH\Năm 3 - kì 2\Mật mã học CS\CuoiKi\aes_file_encryptor_restructured_cfb_ofb\aes_file_encryptor\core\key_manager.py ===
+from __future__ import annotations
+
+"""Password-protected key storage using PBKDF2 + salt.
+
+This module stores AES keys in a separate JSON key file protected by:
+- PBKDF2-HMAC-SHA256 for key derivation
+- AES-256-CBC for encrypting the key material
+- HMAC-SHA256 for integrity and wrong-password detection
+"""
+
+from dataclasses import dataclass
+import base64
+import hashlib
+import hmac
+import json
+import os
+from pathlib import Path
+from typing import Optional
+
+from Crypto.Cipher import AES as CryptoAES
+
+from .aes_engine import (
+    BLOCK_SIZE,
+    InvalidKeyLengthError,
+    generate_iv,
+    pad_pkcs7,
+    unpad_pkcs7,
+    validate_key,
+    validate_key_size_bits,
+)
+
+KEY_FILE_MAGIC = "AESKEY1"
+KEY_FILE_VERSION = 1
+DEFAULT_PBKDF2_ITERATIONS = 200_000
+SALT_SIZE = 16
+WRAP_KEY_SIZE = 32
+MAC_KEY_SIZE = 32
+
+
+class KeyManagerError(Exception):
+    """Base exception for key storage operations."""
+
+
+class KeyFileFormatError(KeyManagerError):
+    """Raised when a key file is malformed or incompatible."""
+
+
+class AuthenticationError(KeyManagerError):
+    """Raised when the password is wrong or the key file is tampered with."""
+
+
+@dataclass(slots=True)
+class ProtectedKeyMetadata:
+    key_size_bits: int
+    iterations: int
+    path: Optional[str] = None
+
+
+
+def _b64e(data: bytes) -> str:
+    return base64.b64encode(data).decode("ascii")
+
+
+
+def _b64d(text: str) -> bytes:
+    return base64.b64decode(text.encode("ascii"))
+
+
+
+def derive_key_from_password(password: str, salt: bytes, key_size_bits: int, iterations: int = DEFAULT_PBKDF2_ITERATIONS) -> bytes:
+    """Derive an AES key directly from a password for testing or optional use."""
+    validate_key_size_bits(key_size_bits)
+    if not password:
+        raise KeyManagerError("Password cannot be empty.")
+    return hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, iterations, dklen=key_size_bits // 8)
+
+
+
+def _derive_wrap_and_mac_keys(password: str, salt: bytes, iterations: int) -> tuple[bytes, bytes]:
+    if not password:
+        raise KeyManagerError("Password cannot be empty.")
+    stretched = hashlib.pbkdf2_hmac(
+        "sha256",
+        password.encode("utf-8"),
+        salt,
+        iterations,
+        dklen=WRAP_KEY_SIZE + MAC_KEY_SIZE,
+    )
+    return stretched[:WRAP_KEY_SIZE], stretched[WRAP_KEY_SIZE:]
+
+
+
+def generate_salt() -> bytes:
+    return os.urandom(SALT_SIZE)
+
+
+
+def save_protected_key(key: bytes, password: str, output_path: str | Path, iterations: int = DEFAULT_PBKDF2_ITERATIONS) -> ProtectedKeyMetadata:
+    validate_key(key)
+    if not password:
+        raise KeyManagerError("Password cannot be empty.")
+
+    salt = generate_salt()
+    iv = generate_iv()
+    wrap_key, mac_key = _derive_wrap_and_mac_keys(password, salt, iterations)
+
+    cipher = CryptoAES.new(wrap_key, CryptoAES.MODE_CBC, iv=iv)
+    ciphertext = cipher.encrypt(pad_pkcs7(key, BLOCK_SIZE))
+
+    key_size_bits = len(key) * 8
+    metadata_for_mac = (
+        KEY_FILE_MAGIC.encode("utf-8")
+        + KEY_FILE_VERSION.to_bytes(1, "big")
+        + iterations.to_bytes(4, "big")
+        + key_size_bits.to_bytes(2, "big")
+        + salt
+        + iv
+        + ciphertext
+    )
+    mac = hmac.new(mac_key, metadata_for_mac, hashlib.sha256).digest()
+
+    payload = {
+        "magic": KEY_FILE_MAGIC,
+        "version": KEY_FILE_VERSION,
+        "iterations": iterations,
+        "key_size_bits": key_size_bits,
+        "salt": _b64e(salt),
+        "iv": _b64e(iv),
+        "ciphertext": _b64e(ciphertext),
+        "hmac": _b64e(mac),
+    }
+
+    path = Path(output_path)
+    path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    return ProtectedKeyMetadata(key_size_bits=key_size_bits, iterations=iterations, path=str(path))
+
+
+
+def load_protected_key(input_path: str | Path, password: str) -> tuple[bytes, ProtectedKeyMetadata]:
+    if not password:
+        raise KeyManagerError("Password cannot be empty.")
+
+    path = Path(input_path)
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise KeyFileFormatError(f"Unable to read key file: {exc}") from exc
+
+    try:
+        magic = payload["magic"]
+        version = int(payload["version"])
+        iterations = int(payload["iterations"])
+        key_size_bits = int(payload["key_size_bits"])
+        salt = _b64d(payload["salt"])
+        iv = _b64d(payload["iv"])
+        ciphertext = _b64d(payload["ciphertext"])
+        mac = _b64d(payload["hmac"])
+    except (KeyError, ValueError, TypeError) as exc:
+        raise KeyFileFormatError(f"Malformed key file: {exc}") from exc
+
+    if magic != KEY_FILE_MAGIC or version != KEY_FILE_VERSION:
+        raise KeyFileFormatError("Unsupported key file format.")
+    validate_key_size_bits(key_size_bits)
+    if len(iv) != BLOCK_SIZE or len(salt) != SALT_SIZE:
+        raise KeyFileFormatError("Invalid salt or IV length in key file.")
+    if len(ciphertext) % BLOCK_SIZE != 0:
+        raise KeyFileFormatError("Encrypted key data length is invalid.")
+
+    wrap_key, mac_key = _derive_wrap_and_mac_keys(password, salt, iterations)
+    metadata_for_mac = (
+        magic.encode("utf-8")
+        + version.to_bytes(1, "big")
+        + iterations.to_bytes(4, "big")
+        + key_size_bits.to_bytes(2, "big")
+        + salt
+        + iv
+        + ciphertext
+    )
+    expected_mac = hmac.new(mac_key, metadata_for_mac, hashlib.sha256).digest()
+    if not hmac.compare_digest(mac, expected_mac):
+        raise AuthenticationError("Wrong password or key file was modified.")
+
+    cipher = CryptoAES.new(wrap_key, CryptoAES.MODE_CBC, iv=iv)
+    try:
+        key = unpad_pkcs7(cipher.decrypt(ciphertext), BLOCK_SIZE)
+    except Exception as exc:
+        raise AuthenticationError("Unable to decrypt stored key.") from exc
+
+    try:
+        validate_key(key)
+    except InvalidKeyLengthError as exc:
+        raise KeyFileFormatError("Recovered key has invalid length.") from exc
+
+    return key, ProtectedKeyMetadata(key_size_bits=key_size_bits, iterations=iterations, path=str(path))
+
+
+__all__ = [
+    "KEY_FILE_MAGIC",
+    "KEY_FILE_VERSION",
+    "DEFAULT_PBKDF2_ITERATIONS",
+    "SALT_SIZE",
+    "KeyManagerError",
+    "KeyFileFormatError",
+    "AuthenticationError",
+    "ProtectedKeyMetadata",
+    "derive_key_from_password",
+    "generate_salt",
+    "save_protected_key",
+    "load_protected_key",
+]
+
+
+=== D:\TÀI LIỆU ĐH\Năm 3 - kì 2\Mật mã học CS\CuoiKi\aes_file_encryptor_restructured_cfb_ofb\aes_file_encryptor\core\__init__.py ===
+"""Core backend package for AES File Encryptor."""
+
+from .aes_engine import decrypt_bytes, encrypt_bytes, generate_random_key, parse_user_key
+from .file_processor import decrypt_file, encrypt_file, inspect_encrypted_file
+
+__all__ = [
+    "decrypt_bytes",
+    "encrypt_bytes",
+    "generate_random_key",
+    "parse_user_key",
+    "decrypt_file",
+    "encrypt_file",
+    "inspect_encrypted_file",
+]
+
+
+=== D:\TÀI LIỆU ĐH\Năm 3 - kì 2\Mật mã học CS\CuoiKi\aes_file_encryptor_restructured_cfb_ofb\aes_file_encryptor\scripts\benchmark.py ===
+from __future__ import annotations
+
+"""Benchmark encryption/decryption time for 1KB, 1MB, and 100MB files."""
+
+import argparse
+import csv
+from pathlib import Path
+import sys
+import tempfile
+import time
+
+ROOT_DIR = Path(__file__).resolve().parents[1]
+if str(ROOT_DIR) not in sys.path:
+    sys.path.insert(0, str(ROOT_DIR))
+
+from core.aes_engine import VALID_AES_MODES, generate_random_key
+from core.file_processor import decrypt_file, encrypt_file
+
+SIZES = [
+    ("1KB", 1 * 1024),
+    ("1MB", 1 * 1024 * 1024),
+    ("100MB", 100 * 1024 * 1024),
+]
+DEFAULT_MODES = ("CBC", "CFB", "OFB", "ECB")
+
+
+def _create_test_file(path: Path, size: int) -> None:
+    chunk = b"A" * (1024 * 1024)
+    remaining = size
+    with path.open("wb") as f:
+        while remaining > 0:
+            piece = chunk[: min(len(chunk), remaining)]
+            f.write(piece)
+            remaining -= len(piece)
+
+
+def run_benchmark(
+    modes: tuple[str, ...] = DEFAULT_MODES,
+    key_size_bits: int = 256,
+) -> list[dict[str, str | float | int]]:
+    results: list[dict[str, str | float | int]] = []
+    normalized_modes = tuple(mode.upper() for mode in modes)
+    for mode in normalized_modes:
+        if mode not in VALID_AES_MODES:
+            raise ValueError(f"Unsupported mode: {mode}")
+
+    with tempfile.TemporaryDirectory(prefix="aes_bench_") as tmp_dir:
+        tmp = Path(tmp_dir)
+        for mode in normalized_modes:
+            key = generate_random_key(key_size_bits)
+            for label, size in SIZES:
+                plain_path = tmp / f"{label}_{mode}.bin"
+                enc_path = tmp / f"{label}_{mode}.bin.aes"
+                dec_path = tmp / f"{label}_{mode}.bin.dec"
+                _create_test_file(plain_path, size)
+
+                t0 = time.perf_counter()
+                encrypt_file(plain_path, enc_path, key=key, mode=mode)
+                t1 = time.perf_counter()
+
+                t2 = time.perf_counter()
+                decrypt_file(enc_path, dec_path, key=key)
+                t3 = time.perf_counter()
+
+                if dec_path.read_bytes() != plain_path.read_bytes():
+                    raise RuntimeError(f"Benchmark roundtrip failed for {label} {mode}.")
+
+                results.append(
+                    {
+                        "file_size_label": label,
+                        "file_size_bytes": size,
+                        "mode": mode,
+                        "key_size_bits": key_size_bits,
+                        "encrypt_seconds": round(t1 - t0, 6),
+                        "decrypt_seconds": round(t3 - t2, 6),
+                    }
+                )
+
+    return results
+
+
+def save_csv(results: list[dict[str, str | float | int]], output_path: str | Path = "benchmark_results.csv") -> Path:
+    output = Path(output_path)
+    with output.open("w", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(
+            f,
+            fieldnames=[
+                "file_size_label",
+                "file_size_bytes",
+                "mode",
+                "key_size_bits",
+                "encrypt_seconds",
+                "decrypt_seconds",
+            ],
+        )
+        writer.writeheader()
+        writer.writerows(results)
+    return output
+
+
+def print_markdown_table(results: list[dict[str, str | float | int]]) -> None:
+    print("| File size | Mode | Key size | Encrypt (s) | Decrypt (s) |")
+    print("|---|---:|---:|---:|---:|")
+    for row in results:
+        print(
+            f"| {row['file_size_label']} | {row['mode']} | {row['key_size_bits']} | "
+            f"{row['encrypt_seconds']} | {row['decrypt_seconds']} |"
+        )
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Benchmark AES file encryption modes.")
+    parser.add_argument(
+        "--modes",
+        nargs="+",
+        default=list(DEFAULT_MODES),
+        help="AES modes to benchmark: ECB CBC CFB OFB",
+    )
+    parser.add_argument("--key-size", type=int, default=256, choices=(128, 192, 256))
+    parser.add_argument("--csv", default="benchmark_results.csv")
+    return parser.parse_args()
+
+
+if __name__ == "__main__":
+    args = parse_args()
+    data = run_benchmark(tuple(args.modes), args.key_size)
+    print_markdown_table(data)
+    csv_path = save_csv(data, args.csv)
+    print(f"\nSaved results to: {csv_path.resolve()}")
+
+
+=== D:\TÀI LIỆU ĐH\Năm 3 - kì 2\Mật mã học CS\CuoiKi\aes_file_encryptor_restructured_cfb_ofb\aes_file_encryptor\scripts\openssl_compare.py ===
+from __future__ import annotations
+
+"""Compare project AES byte encryption with OpenSSL for ECB/CBC/CFB/OFB."""
+
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+
+ROOT_DIR = Path(__file__).resolve().parents[1]
+if str(ROOT_DIR) not in sys.path:
+    sys.path.insert(0, str(ROOT_DIR))
+
+from core.aes_engine import encrypt_bytes
+
+OPENSSL_ALGORITHMS = {
+    "ECB": "aes-128-ecb",
+    "CBC": "aes-128-cbc",
+    "CFB": "aes-128-cfb",
+    "OFB": "aes-128-ofb",
+}
+
+
+def openssl_encrypt(algorithm: str, key_hex: str, plaintext: bytes, iv_hex: str | None = None) -> bytes:
+    if not shutil.which("openssl"):
+        raise RuntimeError("OpenSSL executable was not found.")
+
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        tmp = Path(tmp_dir)
+        in_file = tmp / "plain.bin"
+        out_file = tmp / "cipher.bin"
+        in_file.write_bytes(plaintext)
+        cmd = [
+            "openssl",
+            "enc",
+            f"-{algorithm}",
+            "-K",
+            key_hex,
+            "-nosalt",
+            "-in",
+            str(in_file),
+            "-out",
+            str(out_file),
+        ]
+        if iv_hex is not None:
+            cmd.extend(["-iv", iv_hex])
+
+        result = subprocess.run(cmd, capture_output=True, text=True)
+        if result.returncode != 0:
+            raise RuntimeError(result.stderr.strip())
+        return out_file.read_bytes()
+
+
+def main() -> int:
+    key = bytes.fromhex("00112233445566778899aabbccddeeff")
+    iv = bytes.fromhex("0102030405060708090a0b0c0d0e0f10")
+    ok = True
+
+    for mode, algorithm in OPENSSL_ALGORITHMS.items():
+        plaintext = f"AES OpenSSL compatibility test for {mode}.".encode("ascii")
+        project_result = encrypt_bytes(plaintext, key, mode=mode, iv=None if mode == "ECB" else iv)
+        openssl_result = openssl_encrypt(
+            algorithm,
+            key.hex(),
+            plaintext,
+            None if mode == "ECB" else iv.hex(),
+        )
+        matches = project_result.ciphertext == openssl_result
+        ok = ok and matches
+        status = "PASS" if matches else "FAIL"
+        print(f"{mode}: {status} project={project_result.ciphertext.hex()} openssl={openssl_result.hex()}")
+
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+
+
+=== D:\TÀI LIỆU ĐH\Năm 3 - kì 2\Mật mã học CS\CuoiKi\aes_file_encryptor_restructured_cfb_ofb\aes_file_encryptor\tests\test_backend.py ===
+from __future__ import annotations
+
+import shutil
+import subprocess
+import tempfile
+from pathlib import Path
+import unittest
+
+from core.aes_engine import (
+    BLOCK_MODES,
+    BLOCK_SIZE,
+    InvalidPaddingError,
+    decrypt_bytes,
+    encrypt_bytes,
+    generate_random_key,
+    parse_user_key,
+    unpad_pkcs7,
+)
+from core.file_format import HEADER_STRUCT, FileHeader, parse_header
+from core.file_processor import (
+    decrypt_file,
+    encrypt_file,
+    inspect_encrypted_file,
+    suggest_decrypted_output_path,
+    suggest_encrypted_output_path,
+)
+from core.key_manager import AuthenticationError, load_protected_key, save_protected_key
+
+ALL_MODES = ("ECB", "CBC", "CFB", "OFB")
+ALL_KEY_SIZES = (128, 192, 256)
+EDGE_SIZES = (0, 1, 15, 16, 17, 64, 1000)
+
+
+class AESByteTests(unittest.TestCase):
+    def test_encrypt_decrypt_roundtrip_all_modes_key_sizes_and_edge_lengths(self) -> None:
+        for key_bits in ALL_KEY_SIZES:
+            key = generate_random_key(key_bits)
+            for mode in ALL_MODES:
+                for size in EDGE_SIZES:
+                    plaintext = bytes((i % 251 for i in range(size)))
+                    result = encrypt_bytes(plaintext, key, mode=mode)
+                    decrypted = decrypt_bytes(result.ciphertext, key, mode=mode, iv=result.iv)
+                    self.assertEqual(decrypted, plaintext)
+                    self.assertEqual(result.mode, mode)
+                    self.assertEqual(result.key_size_bits, key_bits)
+                    if mode == "ECB":
+                        self.assertIsNone(result.iv)
+                    else:
+                        self.assertIsNotNone(result.iv)
+                        self.assertEqual(len(result.iv or b""), BLOCK_SIZE)
+
+    def test_block_modes_pad_and_stream_modes_do_not_pad(self) -> None:
+        key = generate_random_key(128)
+        plaintext = b"12345"
+        for mode in ALL_MODES:
+            result = encrypt_bytes(plaintext, key, mode=mode)
+            if mode in BLOCK_MODES:
+                self.assertEqual(len(result.ciphertext) % BLOCK_SIZE, 0)
+                self.assertGreater(len(result.ciphertext), len(plaintext))
+            else:
+                self.assertEqual(len(result.ciphertext), len(plaintext))
+
+    def test_invalid_padding_detection(self) -> None:
+        with self.assertRaises(InvalidPaddingError):
+            unpad_pkcs7(b"1234567890123450")
+
+    def test_parse_user_key_hex(self) -> None:
+        key = parse_user_key("00112233445566778899aabbccddeeff", 128)
+        self.assertEqual(key.hex(), "00112233445566778899aabbccddeeff")
+
+
+class KeyManagerTests(unittest.TestCase):
+    def test_save_and_load_protected_key(self) -> None:
+        key = generate_random_key(256)
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            path = Path(tmp_dir) / "secret.akey"
+            save_protected_key(key, "strong-password", path)
+            loaded_key, meta = load_protected_key(path, "strong-password")
+            self.assertEqual(loaded_key, key)
+            self.assertEqual(meta.key_size_bits, 256)
+
+    def test_wrong_password_rejected(self) -> None:
+        key = generate_random_key(128)
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            path = Path(tmp_dir) / "secret.akey"
+            save_protected_key(key, "right-pass", path)
+            with self.assertRaises(AuthenticationError):
+                load_protected_key(path, "wrong-pass")
+
+
+class FileProcessorTests(unittest.TestCase):
+    def test_file_roundtrip_all_modes_and_edge_lengths(self) -> None:
+        key = generate_random_key(256)
+        for mode in ALL_MODES:
+            for size in EDGE_SIZES:
+                data = bytes((i % 251 for i in range(size)))
+                with tempfile.TemporaryDirectory() as tmp_dir:
+                    tmp = Path(tmp_dir)
+                    plain = tmp / f"plain_{mode}_{size}.bin"
+                    enc = tmp / f"plain_{mode}_{size}.bin.aes"
+                    dec = tmp / f"plain_{mode}_{size}.bin.dec"
+                    plain.write_bytes(data)
+
+                    header = encrypt_file(plain, enc, key=key, mode=mode, chunk_size=4096)
+                    decrypt_file(enc, dec, key=key, chunk_size=4096)
+                    self.assertEqual(dec.read_bytes(), data)
+                    self.assertEqual(header.mode, mode)
+                    self.assertEqual(header.original_size, len(data))
+
+    def test_file_roundtrip_multichunk(self) -> None:
+        data = (b"OpenAI" * 10000) + b"END"
+        key = generate_random_key(256)
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            plain = Path(tmp_dir) / "plain.bin"
+            enc = Path(tmp_dir) / "plain.bin.aes"
+            dec = Path(tmp_dir) / "plain.bin.dec"
+            plain.write_bytes(data)
+
+            encrypt_file(plain, enc, key=key, mode="CFB", chunk_size=4096)
+            decrypt_file(enc, dec, key=key, chunk_size=4096)
+            self.assertEqual(dec.read_bytes(), data)
+
+    def test_header_is_readable_and_contains_original_size(self) -> None:
+        key = generate_random_key(128)
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            plain = Path(tmp_dir) / "p.txt"
+            enc = Path(tmp_dir) / "p.txt.aes"
+            data = b"abc"
+            plain.write_bytes(data)
+            encrypt_file(plain, enc, key=key, mode="OFB")
+            with enc.open("rb") as f:
+                header = parse_header(f.read(HEADER_STRUCT.size))
+            self.assertIsInstance(header, FileHeader)
+            self.assertEqual(header.mode, "OFB")
+            self.assertEqual(header.key_size_bits, 128)
+            self.assertEqual(header.original_size, len(data))
+            self.assertEqual(len(header.iv), BLOCK_SIZE)
+
+    def test_inspect_and_suggest_paths(self) -> None:
+        key = generate_random_key(128)
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            plain = Path(tmp_dir) / "note.txt"
+            enc = Path(suggest_encrypted_output_path(plain))
+            dec = Path(suggest_decrypted_output_path(enc))
+            plain.write_bytes(b"hello")
+            encrypt_file(plain, enc, key=key, mode="CBC")
+            header = inspect_encrypted_file(enc)
+            self.assertEqual(header.mode, "CBC")
+            self.assertEqual(dec.name, "note.txt")
+
+
+@unittest.skipUnless(shutil.which("openssl"), "OpenSSL not available")
+class OpenSSLCompatibilityTests(unittest.TestCase):
+    def _openssl_encrypt(self, algorithm: str, key_hex: str, plaintext: bytes, iv_hex: str | None = None) -> bytes:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tmp = Path(tmp_dir)
+            in_file = tmp / "plain.bin"
+            out_file = tmp / "cipher.bin"
+            in_file.write_bytes(plaintext)
+
+            cmd = [
+                "openssl",
+                "enc",
+                f"-{algorithm}",
+                "-K",
+                key_hex,
+                "-nosalt",
+                "-in",
+                str(in_file),
+                "-out",
+                str(out_file),
+            ]
+            if iv_hex is not None:
+                cmd.extend(["-iv", iv_hex])
+
+            result = subprocess.run(cmd, capture_output=True, text=True)
+            if result.returncode != 0:
+                self.fail(f"OpenSSL failed: {result.stderr}")
+            return out_file.read_bytes()
+
+    def test_all_modes_match_openssl(self) -> None:
+        key = bytes.fromhex("00112233445566778899aabbccddeeff")
+        iv = bytes.fromhex("0102030405060708090a0b0c0d0e0f10")
+        cases = (
+            ("ECB", "aes-128-ecb", None),
+            ("CBC", "aes-128-cbc", iv),
+            ("CFB", "aes-128-cfb", iv),
+            ("OFB", "aes-128-ofb", iv),
+        )
+        for mode, algorithm, case_iv in cases:
+            plaintext = f"AES interoperability test for {mode} mode.".encode("ascii")
+            ours = encrypt_bytes(plaintext, key, mode=mode, iv=case_iv)
+            theirs = self._openssl_encrypt(
+                algorithm,
+                key.hex(),
+                plaintext,
+                None if case_iv is None else case_iv.hex(),
+            )
+            self.assertEqual(ours.ciphertext, theirs)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
+
+
+=== D:\TÀI LIỆU ĐH\Năm 3 - kì 2\Mật mã học CS\CuoiKi\aes_file_encryptor_restructured_cfb_ofb\aes_file_encryptor\ui\app.py ===
+from __future__ import annotations
+
+import threading
+import traceback
+from pathlib import Path
+import tkinter as tk
+from tkinter import filedialog, messagebox, simpledialog, ttk
+
+from core.aes_engine import generate_random_key, parse_user_key
+from core.file_processor import decrypt_file, encrypt_file, inspect_encrypted_file, suggest_decrypted_output_path, suggest_encrypted_output_path
+from core.key_manager import AuthenticationError, load_protected_key, save_protected_key
+
+
+class AESFileApp:
+    def __init__(self, root: tk.Tk) -> None:
+        self.root = root
+        self.root.title("AES File Encryptor")
+        self.root.geometry("760x420")
+        self.root.minsize(720, 400)
+
+        self.file_path_var = tk.StringVar()
+        self.mode_var = tk.StringVar(value="CBC")
+        self.key_size_var = tk.StringVar(value="256")
+        self.key_input_var = tk.StringVar()
+        self.status_var = tk.StringVar(value="Sáºµn sÃ ng.")
+        self.progress_var = tk.DoubleVar(value=0.0)
+        self.is_busy = False
+
+        self._build_ui()
+        self._bind_events()
+        self._update_action_states()
+
+    def _build_ui(self) -> None:
+        padding = {"padx": 12, "pady": 8}
+        main = ttk.Frame(self.root)
+        main.pack(fill="both", expand=True)
+
+        title = ttk.Label(main, text="MÃ£ hÃ³a/Giáº£i mÃ£ file báº±ng AES", font=("Segoe UI", 16, "bold"))
+        title.pack(anchor="w", **padding)
+
+        container = ttk.Frame(main)
+        container.pack(fill="both", expand=True, padx=12, pady=8)
+        container.columnconfigure(1, weight=1)
+
+        ttk.Label(container, text="File:").grid(row=0, column=0, sticky="w", padx=8, pady=8)
+        self.file_entry = ttk.Entry(container, textvariable=self.file_path_var)
+        self.file_entry.grid(row=0, column=1, sticky="ew", padx=8, pady=8)
+        self.browse_button = ttk.Button(container, text="Chá»n file...", command=self._choose_file)
+        self.browse_button.grid(row=0, column=2, sticky="ew", padx=8, pady=8)
+
+        ttk.Label(container, text="Cháº¿ Ä‘á»™ AES:").grid(row=1, column=0, sticky="w", padx=8, pady=8)
+        self.mode_combo = ttk.Combobox(container, textvariable=self.mode_var, values=["CBC", "CFB", "OFB", "ECB"], state="readonly")
+        self.mode_combo.grid(row=1, column=1, sticky="w", padx=8, pady=8)
+
+        ttk.Label(container, text="Äá»™ dÃ i khÃ³a:").grid(row=2, column=0, sticky="w", padx=8, pady=8)
+        self.key_size_combo = ttk.Combobox(container, textvariable=self.key_size_var, values=["128", "192", "256"], state="readonly")
+        self.key_size_combo.grid(row=2, column=1, sticky="w", padx=8, pady=8)
+
+        ttk.Label(container, text="KhÃ³a (hex hoáº·c text):").grid(row=3, column=0, sticky="nw", padx=8, pady=8)
+        self.key_entry = ttk.Entry(container, textvariable=self.key_input_var)
+        self.key_entry.grid(row=3, column=1, sticky="ew", padx=8, pady=8)
+
+        key_button_frame = ttk.Frame(container)
+        key_button_frame.grid(row=3, column=2, sticky="nsew", padx=8, pady=8)
+        self.generate_key_button = ttk.Button(key_button_frame, text="Táº¡o khÃ³a", command=self._generate_key)
+        self.generate_key_button.pack(fill="x", pady=2)
+        self.save_key_button = ttk.Button(key_button_frame, text="LÆ°u khÃ³a", command=self._save_key_file)
+        self.save_key_button.pack(fill="x", pady=2)
+        self.load_key_button = ttk.Button(key_button_frame, text="Náº¡p khÃ³a", command=self._load_key_file)
+        self.load_key_button.pack(fill="x", pady=2)
+
+        info_text = (
+            "Gá»£i Ã½: náº¿u nháº­p chuá»—i hex Ä‘Ãºng Ä‘á»™ dÃ i, chÆ°Æ¡ng trÃ¬nh dÃ¹ng trá»±c tiáº¿p. "
+            "Náº¿u nháº­p text thÆ°á»ng, chÆ°Æ¡ng trÃ¬nh sáº½ bÄƒm SHA-256 rá»“i cáº¯t theo Ä‘á»™ dÃ i khÃ³a Ä‘Ã£ chá»n."
+        )
+        ttk.Label(container, text=info_text, wraplength=620, foreground="#444444").grid(
+            row=4, column=0, columnspan=3, sticky="w", padx=8, pady=(0, 12)
+        )
+
+        action_frame = ttk.Frame(container)
+        action_frame.grid(row=5, column=0, columnspan=3, sticky="ew", padx=8, pady=8)
+        action_frame.columnconfigure(0, weight=1)
+        action_frame.columnconfigure(1, weight=1)
+        self.encrypt_button = ttk.Button(action_frame, text="MÃ£ hÃ³a", command=self._handle_encrypt)
+        self.encrypt_button.grid(row=0, column=0, sticky="ew", padx=6)
+        self.decrypt_button = ttk.Button(action_frame, text="Giáº£i mÃ£", command=self._handle_decrypt)
+        self.decrypt_button.grid(row=0, column=1, sticky="ew", padx=6)
+
+        self.progress = ttk.Progressbar(container, variable=self.progress_var, maximum=100)
+        self.progress.grid(row=6, column=0, columnspan=3, sticky="ew", padx=8, pady=(16, 8))
+
+        status_frame = ttk.LabelFrame(container, text="Tráº¡ng thÃ¡i")
+        status_frame.grid(row=7, column=0, columnspan=3, sticky="nsew", padx=8, pady=8)
+        status_frame.columnconfigure(0, weight=1)
+        self.status_label = ttk.Label(status_frame, textvariable=self.status_var, wraplength=660)
+        self.status_label.grid(row=0, column=0, sticky="w", padx=10, pady=10)
+
+    def _bind_events(self) -> None:
+        self.file_path_var.trace_add("write", lambda *_: self._update_action_states())
+        self.key_input_var.trace_add("write", lambda *_: self._update_action_states())
+
+    def _update_action_states(self) -> None:
+        has_file = bool(self.file_path_var.get().strip())
+        has_key = bool(self.key_input_var.get().strip())
+        can_run = (not self.is_busy) and has_file and has_key
+        self.encrypt_button.configure(state="normal" if can_run else "disabled")
+        self.decrypt_button.configure(state="normal" if can_run else "disabled")
+
+        key_buttons_state = "disabled" if self.is_busy else "normal"
+        browse_state = "disabled" if self.is_busy else "normal"
+        self.browse_button.configure(state=browse_state)
+        self.generate_key_button.configure(state=key_buttons_state)
+        self.save_key_button.configure(state=key_buttons_state)
+        self.load_key_button.configure(state=key_buttons_state)
+        self.mode_combo.configure(state="disabled" if self.is_busy else "readonly")
+        self.key_size_combo.configure(state="disabled" if self.is_busy else "readonly")
+
+    def _set_busy(self, busy: bool) -> None:
+        self.is_busy = busy
+        self._update_action_states()
+
+    def _set_progress(self, percent: float, message: str) -> None:
+        self.progress_var.set(percent)
+        self.status_var.set(f"{message} ({percent:.1f}%)")
+
+    def _choose_file(self) -> None:
+        path = filedialog.askopenfilename(title="Chá»n file cáº§n xá»­ lÃ½")
+        if path:
+            self.file_path_var.set(path)
+            self.status_var.set("Da chon file.")
+            self._inspect_source_file()
+
+    def _inspect_source_file(self) -> None:
+        path_text = self.file_path_var.get().strip()
+        if not path_text:
+            return
+        path = Path(path_text)
+        if not path.is_file():
+            return
+        try:
+            header = inspect_encrypted_file(path)
+        except Exception:
+            return
+        self.mode_var.set(header.mode)
+        self.key_size_var.set(str(header.key_size_bits))
+        iv_info = "no IV" if header.mode == "ECB" else f"IV: {header.iv.hex()}"
+        self.status_var.set(
+            f"Encrypted file detected. Mode: {header.mode}, key: {header.key_size_bits} bit, "
+            f"original size: {header.original_size} bytes, {iv_info}."
+        )
+
+    def _generate_key(self) -> None:
+        key_bits = int(self.key_size_var.get())
+        key = generate_random_key(key_bits)
+        self.key_input_var.set(key.hex())
+        self.status_var.set(f"ÄÃ£ táº¡o khÃ³a ngáº«u nhiÃªn {key_bits} bit.")
+
+    def _get_current_key(self) -> bytes:
+        return parse_user_key(self.key_input_var.get(), int(self.key_size_var.get()))
+
+    def _save_key_file(self) -> None:
+        try:
+            key = self._get_current_key()
+        except Exception as exc:
+            messagebox.showerror("KhÃ³a khÃ´ng há»£p lá»‡", str(exc))
+            return
+
+        output_path = filedialog.asksaveasfilename(
+            title="LÆ°u file khÃ³a",
+            defaultextension=".akey",
+            filetypes=[("AES key file", "*.akey"), ("All files", "*.*")],
+        )
+        if not output_path:
+            return
+
+        password = simpledialog.askstring("Máº­t kháº©u", "Nháº­p máº­t kháº©u Ä‘á»ƒ báº£o vá»‡ khÃ³a:", show="*")
+        if password is None:
+            return
+        confirm = simpledialog.askstring("XÃ¡c nháº­n", "Nháº­p láº¡i máº­t kháº©u:", show="*")
+        if confirm is None:
+            return
+        if password != confirm:
+            messagebox.showerror("Lá»—i", "Hai máº­t kháº©u khÃ´ng khá»›p.")
+            return
+
+        try:
+            save_protected_key(key, password, output_path)
+        except Exception as exc:
+            messagebox.showerror("Lá»—i lÆ°u khÃ³a", str(exc))
+            return
+
+        self.status_var.set(f"ÄÃ£ lÆ°u khÃ³a báº£o vá»‡ báº±ng máº­t kháº©u táº¡i: {output_path}")
+        messagebox.showinfo("ThÃ nh cÃ´ng", "ÄÃ£ lÆ°u khÃ³a thÃ nh cÃ´ng.")
+
+    def _load_key_file(self) -> None:
+        input_path = filedialog.askopenfilename(
+            title="Náº¡p file khÃ³a",
+            filetypes=[("AES key file", "*.akey"), ("All files", "*.*")],
+        )
+        if not input_path:
+            return
+
+        password = simpledialog.askstring("Máº­t kháº©u", "Nháº­p máº­t kháº©u Ä‘á»ƒ má»Ÿ khÃ³a:", show="*")
+        if password is None:
+            return
+
+        try:
+            key, metadata = load_protected_key(input_path, password)
+        except AuthenticationError as exc:
+            messagebox.showerror("Sai máº­t kháº©u", str(exc))
+            return
+        except Exception as exc:
+            messagebox.showerror("Lá»—i náº¡p khÃ³a", str(exc))
+            return
+
+        self.key_size_var.set(str(metadata.key_size_bits))
+        self.key_input_var.set(key.hex())
+        self.status_var.set(f"ÄÃ£ náº¡p khÃ³a {metadata.key_size_bits} bit tá»« file khÃ³a.")
+        messagebox.showinfo("ThÃ nh cÃ´ng", "ÄÃ£ náº¡p khÃ³a thÃ nh cÃ´ng.")
+
+    def _default_encrypt_output(self, input_path: Path) -> str:
+        return suggest_encrypted_output_path(input_path)
+
+    def _default_decrypt_output(self, input_path: Path) -> str:
+        return suggest_decrypted_output_path(input_path)
+
+    def _handle_encrypt(self) -> None:
+        try:
+            key = self._get_current_key()
+        except Exception as exc:
+            messagebox.showerror("KhÃ³a khÃ´ng há»£p lá»‡", str(exc))
+            return
+
+        input_path = Path(self.file_path_var.get())
+        if not input_path.exists():
+            messagebox.showerror("Lá»—i", "File Ä‘áº§u vÃ o khÃ´ng tá»“n táº¡i.")
+            return
+
+        output_path = filedialog.asksaveasfilename(
+            title="LÆ°u file mÃ£ hÃ³a",
+            initialfile=Path(self._default_encrypt_output(input_path)).name,
+            defaultextension=".aes",
+            filetypes=[("AES encrypted file", "*.aes"), ("All files", "*.*")],
+        )
+        if not output_path:
+            return
+
+        mode = self.mode_var.get()
+
+        def task() -> str:
+            header = encrypt_file(
+                input_path=input_path,
+                output_path=output_path,
+                key=key,
+                mode=mode,
+                progress_callback=lambda p, m: self.root.after(0, self._set_progress, p, m),
+            )
+            iv_info = "khong dung IV" if header.mode == "ECB" else f"IV: {header.iv.hex()}"
+            return f"ÄÃ£ mÃ£ hÃ³a file thÃ nh cÃ´ng. Cháº¿ Ä‘á»™: {header.mode}, khÃ³a: {header.key_size_bits} bit, {iv_info}."
+
+        self._run_background_task(task, "MÃ£ hÃ³a")
+
+    def _handle_decrypt(self) -> None:
+        try:
+            key = self._get_current_key()
+        except Exception as exc:
+            messagebox.showerror("KhÃ³a khÃ´ng há»£p lá»‡", str(exc))
+            return
+
+        input_path = Path(self.file_path_var.get())
+        if not input_path.exists():
+            messagebox.showerror("Lá»—i", "File Ä‘áº§u vÃ o khÃ´ng tá»“n táº¡i.")
+            return
+
+        output_path = filedialog.asksaveasfilename(
+            title="LÆ°u file giáº£i mÃ£",
+            initialfile=Path(self._default_decrypt_output(input_path)).name,
+            filetypes=[("All files", "*.*")],
+        )
+        if not output_path:
+            return
+
+        def task() -> str:
+            header = decrypt_file(
+                input_path=input_path,
+                output_path=output_path,
+                key=key,
+                progress_callback=lambda p, m: self.root.after(0, self._set_progress, p, m),
+            )
+            return f"ÄÃ£ giáº£i mÃ£ thÃ nh cÃ´ng. File sá»­ dá»¥ng cháº¿ Ä‘á»™ {header.mode}, khÃ³a {header.key_size_bits} bit."
+
+        self._run_background_task(task, "Giáº£i mÃ£")
+
+    def _run_background_task(self, task, title: str) -> None:
+        if self.is_busy:
+            return
+
+        self.progress_var.set(0)
+        self.status_var.set(f"{title} Ä‘ang Ä‘Æ°á»£c thá»±c hiá»‡n...")
+        self._set_busy(True)
+
+        def worker() -> None:
+            try:
+                result_message = task()
+            except Exception as exc:
+                details = traceback.format_exc()
+                self.root.after(0, self._finish_task_error, title, exc, details)
+                return
+            self.root.after(0, self._finish_task_success, title, result_message)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _finish_task_success(self, title: str, message: str) -> None:
+        self._set_busy(False)
+        self.progress_var.set(100)
+        self.status_var.set(message)
+        messagebox.showinfo(title, message)
+
+    def _finish_task_error(self, title: str, error: Exception, details: str) -> None:
+        self._set_busy(False)
+        self.progress_var.set(0)
+        self.status_var.set(f"{title} tháº¥t báº¡i: {error}")
+        messagebox.showerror(title, f"{title} tháº¥t báº¡i:\n\n{error}\n\nChi tiáº¿t ká»¹ thuáº­t:\n{details}")
+
+
+def launch_app() -> None:
+    root = tk.Tk()
+    try:
+        root.iconname("AES File Encryptor")
+    except Exception:
+        pass
+    AESFileApp(root)
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    launch_app()
+
+
+=== D:\TÀI LIỆU ĐH\Năm 3 - kì 2\Mật mã học CS\CuoiKi\aes_file_encryptor_restructured_cfb_ofb\aes_file_encryptor\ui\__init__.py ===
+"""Tkinter UI package for AES File Encryptor."""
+
+
+=== D:\TÀI LIỆU ĐH\Năm 3 - kì 2\Mật mã học CS\CuoiKi\aes_file_encryptor_restructured_cfb_ofb\aes_file_encryptor\main.py ===
+from ui.app import launch_app
+
+if __name__ == "__main__":
+    launch_app()
+
+
+=== D:\TÀI LIỆU ĐH\Năm 3 - kì 2\Mật mã học CS\CuoiKi\aes_file_encryptor_restructured_cfb_ofb\aes_file_encryptor\project_tree.txt ===
+Folder PATH listing for volume Data
+Volume serial number is 0000000F 4620:4E25
+D:.
+ª   main.py
+ª   project_tree.txt
+ª   README.md
+ª   requirements.txt
+ª   
++---core
+ª   ª   aes_engine.py
+ª   ª   file_format.py
+ª   ª   file_processor.py
+ª   ª   key_manager.py
+ª   ª   __init__.py
+ª   ª   
+ª   +---__pycache__
+ª           aes_engine.cpython-313.pyc
+ª           file_format.cpython-313.pyc
+ª           file_processor.cpython-313.pyc
+ª           key_manager.cpython-313.pyc
+ª           __init__.cpython-313.pyc
+ª           
++---scripts
+ª       benchmark.py
+ª       openssl_compare.py
+ª       
++---tests
+ª       test_backend.py
+ª       
++---ui
+    ª   app.py
+    ª   __init__.py
+    ª   
+    +---__pycache__
+            app.cpython-313.pyc
+            __init__.cpython-313.pyc
+            
+
+
+=== D:\TÀI LIỆU ĐH\Năm 3 - kì 2\Mật mã học CS\CuoiKi\aes_file_encryptor_restructured_cfb_ofb\aes_file_encryptor\README.md ===
+# AES File Encryptor
+
+Ung dung Python ma hoa/giai ma file cuc bo bang AES voi giao dien Tkinter.
+
+## Chuc nang chinh
+
+- AES-128 / AES-192 / AES-256
+- Che do ECB, CBC, CFB, OFB
+- PKCS7 padding cho ECB/CBC
+- Khong padding cho CFB/OFB vi day la cac che do stream-like
+- Xu ly file theo chunk de ho tro file lon
+- IV ngau nhien cho CBC/CFB/OFB
+- Luu khoa ra file `.akey` duoc bao ve bang PBKDF2 + salt + AES-CBC + HMAC-SHA256
+- Giao dien Tkinter co chon file, chon mode, nhap/tao khoa, luu/nap khoa, progress bar
+- Bo test kiem tra dung dan va so sanh voi OpenSSL
+- Script benchmark cho 1KB / 1MB / 100MB va 4 mode
+
+## Cau truc moi
+
+```text
+aes_file_encryptor/
+|-- main.py
+|-- requirements.txt
+|-- README.md
+|-- core/
+|   |-- __init__.py
+|   |-- aes_engine.py
+|   |-- file_format.py
+|   |-- file_processor.py
+|   `-- key_manager.py
+|-- ui/
+|   |-- __init__.py
+|   `-- app.py
+|-- tests/
+|   `-- test_backend.py
+`-- scripts/
+    |-- benchmark.py
+    `-- openssl_compare.py
+```
+
+## Vai tro tung module
+
+- `main.py`: entry point, chay giao dien.
+- `core/aes_engine.py`: API ma hoa/giai ma bytes, validate mode/key/IV, padding.
+- `core/file_format.py`: dinh nghia header file `.aes`, mode id, original size, IV.
+- `core/file_processor.py`: ma hoa/giai ma file theo chunk, doc/ghi header.
+- `core/key_manager.py`: luu/nap file khoa `.akey` duoc bao ve bang mat khau.
+- `ui/app.py`: giao dien Tkinter.
+- `tests/test_backend.py`: unittest backend va OpenSSL compatibility.
+- `scripts/benchmark.py`: benchmark 4 mode.
+- `scripts/openssl_compare.py`: script doi chieu OpenSSL.
+
+## Cai dat
+
+```bash
+python -m pip install -r requirements.txt
+```
+
+## Chay ung dung
+
+```bash
+python main.py
+```
+
+## Chay test
+
+```bash
+python -m unittest discover -s tests -v
+```
+
+## Chay benchmark
+
+```bash
+python scripts/benchmark.py
+```
+
+Co the chon mode benchmark:
+
+```bash
+python scripts/benchmark.py --modes CBC CFB OFB ECB --key-size 256
+```
+
+## So sanh voi OpenSSL
+
+```bash
+python scripts/openssl_compare.py
+```
+
+## Dinh dang file ma hoa `.aes`
+
+Header version 2 co kich thuoc 32 byte:
+
+- 4 byte magic: `AESF`
+- 1 byte version: `2`
+- 1 byte mode: `1=ECB`, `2=CBC`, `3=CFB`, `4=OFB`
+- 2 byte key size: `128/192/256`
+- 8 byte original size: kich thuoc plaintext ban dau
+- 16 byte IV: zero neu dung ECB, IV ngau nhien neu dung CBC/CFB/OFB
+- Phan sau header la ciphertext
+
+## Luu y bao mat
+
+- ECB chi nen dung cho muc dich hoc tap/so sanh, khong nen dung cho file that.
+- CBC/CFB/OFB can IV ngau nhien va project da tu sinh IV khi ma hoa.
+- File `.akey` co HMAC de phat hien sai mat khau hoac file khoa bi sua.
+- File `.aes` hien chua co HMAC/toan ven toan file. Neu can nang cap bao mat thuc te, nen them Encrypt-then-MAC hoac chuyen sang AES-GCM.
+
+
+=== D:\TÀI LIỆU ĐH\Năm 3 - kì 2\Mật mã học CS\CuoiKi\aes_file_encryptor_restructured_cfb_ofb\aes_file_encryptor\requirements.txt ===
+pycryptodome>=3.23.0
