@@ -1,14 +1,34 @@
 from __future__ import annotations
 
 import threading
-import traceback
 from pathlib import Path
 import tkinter as tk
 from tkinter import filedialog, messagebox, simpledialog, ttk
 
-from core.aes_engine import generate_random_key, parse_user_key
-from core.file_processor import decrypt_file, encrypt_file, inspect_encrypted_file, suggest_decrypted_output_path, suggest_encrypted_output_path
-from core.key_manager import AuthenticationError, load_protected_key, save_protected_key
+from core.aes_engine import (
+    AESError,
+    InvalidKeyLengthError,
+    InvalidModeError,
+    InvalidPaddingError,
+    generate_random_key,
+    parse_user_key,
+)
+from core.file_processor import (
+    FileProcessorError,
+    decrypt_file,
+    encrypt_file,
+    inspect_encrypted_file,
+    suggest_decrypted_output_path,
+    suggest_encrypted_output_path,
+)
+from core.file_format import FileFormatError
+from core.key_manager import (
+    AuthenticationError,
+    KeyFileFormatError,
+    KeyManagerError,
+    load_protected_key,
+    save_protected_key,
+)
 
 
 class AESFileApp:
@@ -303,8 +323,7 @@ class AESFileApp:
             try:
                 result_message = task()
             except Exception as exc:
-                details = traceback.format_exc()
-                self.root.after(0, self._finish_task_error, title, exc, details)
+                self.root.after(0, self._finish_task_error, title, exc)
                 return
             self.root.after(0, self._finish_task_success, title, result_message)
 
@@ -316,11 +335,49 @@ class AESFileApp:
         self.status_var.set(message)
         messagebox.showinfo(title, message)
 
-    def _finish_task_error(self, title: str, error: Exception, details: str) -> None:
+    @staticmethod
+    def _get_friendly_error_message(error: Exception) -> str:
+        """Map exception types to user-friendly Vietnamese messages."""
+        if isinstance(error, InvalidPaddingError):
+            return "Khóa giải mã không đúng hoặc file đã bị thay đổi."
+        if isinstance(error, FileFormatError):
+            return "File không phải là file đã được mã hóa bởi chương trình này, hoặc file bị hỏng."
+        if isinstance(error, InvalidKeyLengthError):
+            return "Độ dài khóa không hợp lệ. Khóa phải có kích thước 128, 192 hoặc 256 bit."
+        if isinstance(error, InvalidModeError):
+            return "Chế độ mã hóa không hợp lệ."
+        if isinstance(error, FileProcessorError):
+            msg = str(error)
+            if "Wrong key" in msg or "wrong key" in msg.lower():
+                return "Khóa giải mã không đúng hoặc file đã bị thay đổi."
+            if "size" in msg.lower() and "match" in msg.lower():
+                return "Giải mã thất bại — khóa không đúng hoặc file đã bị hỏng."
+            if "bits" in msg.lower():
+                return f"Độ dài khóa không khớp: {msg}"
+            return msg
+        if isinstance(error, AuthenticationError):
+            return "Sai mật khẩu hoặc file khóa đã bị thay đổi."
+        if isinstance(error, KeyFileFormatError):
+            return "File khóa không hợp lệ hoặc bị hỏng."
+        if isinstance(error, KeyManagerError):
+            return str(error)
+        if isinstance(error, AESError):
+            return str(error)
+        if isinstance(error, FileNotFoundError):
+            return "Không tìm thấy file. Vui lòng kiểm tra lại đường dẫn."
+        if isinstance(error, PermissionError):
+            return "Không có quyền truy cập file. Vui lòng kiểm tra quyền truy cập."
+        if isinstance(error, OSError):
+            return "Lỗi đọc/ghi file. Vui lòng kiểm tra ổ đĩa hoặc quyền truy cập."
+        # Fallback: chỉ hiện thông báo ngắn gọn, không hiện traceback
+        return "Đã xảy ra lỗi không xác định. Vui lòng thử lại."
+
+    def _finish_task_error(self, title: str, error: Exception) -> None:
         self._set_busy(False)
         self.progress_var.set(0)
-        self.status_var.set(f"{title} thất bại: {error}")
-        messagebox.showerror(title, f"{title} thất bại:\n\n{error}\n\nChi tiết kỹ thuật:\n{details}")
+        friendly_msg = self._get_friendly_error_message(error)
+        self.status_var.set(f"{title} thất bại: {friendly_msg}")
+        messagebox.showerror(title, f"{title} thất bại:\n\n{friendly_msg}")
 
 
 def launch_app() -> None:
